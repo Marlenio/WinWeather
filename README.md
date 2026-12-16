@@ -1,6 +1,9 @@
 # WinWeather
 
-**Release 1.0** — by Strata & Qwen4
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+![AI Assisted](https://img.shields.io/badge/Development-AI_Assisted-purple)
+
+**Release 1.0**
 
 Desktop widget for Windows that shows a 7-day graphical weather forecast (today + 6) in a transparent window with rounded corners, desk-widget style. Italian localization.
 
@@ -51,3 +54,15 @@ C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /
 | `WinWeather.exe` | Compiled executable with embedded sun icon |
 | `WinWeather.ico` | Sun icon used for the executable and the tray bar |
 | `README.md` | This document |
+
+## AI-Assisted Development
+
+WinWeather was developed with the assistance of Artificial Intelligence (AI).
+
+AI tools were used to support software design, source code generation, debugging, and documentation.
+
+## License
+
+WinWeather is released under the Apache License, Version 2.0.
+
+See the [LICENSE](LICENSE) file for the full license text.

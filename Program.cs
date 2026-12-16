@@ -1,3 +1,12 @@
+// WinWeather
+// Copyright (c) 2026 Mario Lener
+// SPDX-License-Identifier: Apache-2.0
+//
+// Developed with the assistance of Artificial Intelligence (AI).
+//
+// Licensed under the Apache License, Version 2.0.
+// https://www.apache.org/licenses/LICENSE-2.0
+
 using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
