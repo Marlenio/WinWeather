@@ -2,52 +2,52 @@
 
 **Release 1.0** — by Strata & Qwen4
 
-Widget desktop per Windows che mostra le previsioni meteo grafiche a 7 giorni (oggi + 6) in una finestra trasparente con angoli arrotondati, stile widget da scrivania. Localizzazione italiana.
+Desktop widget for Windows that shows a 7-day graphical weather forecast (today + 6) in a transparent window with rounded corners, desk-widget style. Italian localization.
 
-## Funzionalità principali
+## Main features
 
-- **Icona nella tray bar**: l'app all'avvio parte ridotta a icona nella barra di sistema, con un'icona a forma di sole.
-  - Click **sinistro** sull'icona: mostra/nasconde la finestra delle previsioni.
-  - Click **destro** sull'icona: apre il menu contestuale.
-- **Finestra meteo**: 7 colonne (nome giorno, data, icona del tempo, temperatura max/min), con nome del luogo e data corrente nell'intestazione.
-- **Posizione della finestra**:
-  - Default: sopra l'icona del sole nella tray bar, rimanendo sempre completamente visibile anche a risoluzioni basse o con l'icona vicina al bordo destro dello schermo.
-  - Se si sposta la finestra trascinandola, la nuova posizione viene memorizzata nel registro (`HKCU\Software\WinWeather`, valori X/Y) e ripristinata anche dopo il riavvio dell'app o di Windows.
-- **Menu contestuale** (tasto destro sull'icona tray):
-  - *Trasparenza finestra*: slider che agisce in tempo reale sull'trasparenza della finestra.
-  - *Avvio automatico*: attiva/disattiva l'avvio all'avvio di Windows (chiave `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, valore `WinWeather`).
-  - *Info*: mostra il numero di release (1.0).
-  - *Esci*: chiude l'applicazione e rimuove l'icona dalla tray bar.
-- **Effetti visivi**: finestra layered (`WS_EX_LAYERED`) con color key magenta per gli angoli arrotondati trasparenti e alpha uniforme per l'effetto "vetro".
-- **Icona**: la stessa icona a sole è usata nella tray bar e nell'eseguibile compilato.
+- **Tray bar icon**: at startup the app minimizes to a sun-shaped icon in the system tray.
+  - **Left** click on the icon: shows/hides the forecast window.
+  - **Right** click on the icon: opens the context menu.
+- **Weather window**: 7 columns (day name, date, weather icon, max/min temperature), with place name and current date in the header.
+- **Window position**:
+  - Default: above the sun icon in the tray bar, always fully visible even at low resolutions or with the icon close to the right edge of the screen.
+  - If the window is moved by dragging, the new position is stored in the registry (`HKCU\Software\WinWeather`, X/Y values) and restored even after restarting the app or Windows.
+- **Context menu** (right-click on the tray icon):
+  - *Window transparency*: slider that acts in real time on the window transparency.
+  - *Auto-start*: enables/disables launch at Windows startup (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` key, `WinWeather` value).
+  - *Info*: shows the release number (1.0).
+  - *Exit*: closes the application and removes the icon from the tray bar.
+- **Visual effects**: layered window (`WS_EX_LAYERED`) with magenta color key for the transparent rounded corners and uniform alpha for the "glass" effect.
+- **Icon**: the same sun icon is used in the tray bar and in the compiled executable.
 
-## Dati meteo
+## Weather data
 
-- Previsioni: [Open-Meteo](https://open-meteo.com) — API libera, senza chiave.
-- Posizione: geolocalizzazione via IP (ipapi.co), con fallback su Roma (41.8919, 12.5113).
+- Forecast: [Open-Meteo](https://open-meteo.com) — free API, no key required.
+- Location: IP geolocation (ipapi.co), with fallback to Rome (41.8919, 12.5113).
 
-## Requisiti
+## Requirements
 
-- Windows 10/11 con .NET Framework 4.x (già presente nelle versioni moderne di Windows).
+- Windows 10/11 with .NET Framework 4.x (already present on modern Windows versions).
 
-## Compilazione
+## Building
 
-Dal root del workspace, con il compilatore di .NET Framework 4:
+From the workspace root, with the .NET Framework 4 compiler:
 
 ```
 C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /win32icon:WinWeather\WinWeather.ico /out:WinWeather\WinWeather.exe /reference:System.dll,System.Drawing.dll,System.Windows.Forms.dll WinWeather\Program.cs
 ```
 
-## Installazione / distribuzione
+## Installation / distribution
 
-- Eseguibile: `C:\Program Files\WinWeather\WinWeather.exe`
-- Sorgenti e risorse (`Program.cs`, `WinWeather.ico`, `README.md`): `D:\Nextcloud\Software_&_Driver\Windows\WinWeather (by Strata & Qwen4)`
+- Executable: `C:\Program Files\WinWeather\WinWeather.exe`
+- Sources and resources (`Program.cs`, `WinWeather.ico`, `README.md`): `D:\Nextcloud\Software_&_Driver\Windows\WinWeather (by Strata & Qwen4)`
 
-## File del progetto
+## Project files
 
-| File | Descrizione |
+| File | Description |
 |------|-------------|
-| `Program.cs` | Sorgente completo dell'applicazione (singolo file) |
-| `WinWeather.exe` | Eseguibile compilato con icona a sole incorporata |
-| `WinWeather.ico` | Icona a sole usata per l'eseguibile e la tray bar |
-| `README.md` | Questo documento |
+| `Program.cs` | Complete application source (single file) |
+| `WinWeather.exe` | Compiled executable with embedded sun icon |
+| `WinWeather.ico` | Sun icon used for the executable and the tray bar |
+| `README.md` | This document |

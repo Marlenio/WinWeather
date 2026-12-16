@@ -13,20 +13,20 @@ namespace WinWeather
 {
     static class Program
     {
-        // Nomi per il single-instance (scope per-utente)
+        // Names for single-instance (per-user scope)
         private const string MutexName = "WinWeather_SingleInstance";
         private const string ShowEventName = "WinWeather_Show";
 
         [STAThread]
         static void Main()
         {
-            // Single instance: se già in esecuzione, non avviare una seconda copia.
+            // Single instance: if already running, do not start a second copy.
             bool createdNew;
             using (Mutex mutex = new Mutex(true, MutexName, out createdNew))
             {
                 if (!createdNew)
                 {
-                    // Chiedi all'istanza attiva di mostrarsi, poi esci.
+                    // Ask the active instance to show itself, then exit.
                     try
                     {
                         using (EventWaitHandle show = EventWaitHandle.OpenExisting(ShowEventName))
@@ -61,7 +61,7 @@ namespace WinWeather
     {
         private readonly ContextMenuStrip _menu;
 
-        // Dati meteo (7 giorni: oggi + 6)
+        // Weather data (7 days: today + 6)
         private string[] _dayNames;
         private string[] _dates;
         private int[] _codes;
@@ -71,32 +71,32 @@ namespace WinWeather
         private string _error = "";
         private bool _loading = true;
 
-        // Trascinamento finestra
+        // Window dragging
         private bool _dragging;
         private Point _dragStart;
 
-        // Tray bar: icona a sole, click mostra/nasconde la finestra
+        // Tray bar: sun icon, click shows/hides the window
         private NotifyIcon _tray;
         private bool _startHidden = true;
-        private bool _hasSavedPos; // true se l'utente ha spostato la finestra
-        private DateTime _menuClosedAt = DateTime.MinValue; // per il toggle del menu tray
+        private bool _hasSavedPos; // true if the user moved the window
+        private DateTime _menuClosedAt = DateTime.MinValue; // for toggling the tray menu
 
         public MainForm()
         {
             Text = "WinWeather";
-            Icon = CreateSunIcon(); // stessa icona a sole della tray bar (anche nella taskbar)
+            Icon = CreateSunIcon(); // same sun icon as the tray bar (also in the taskbar)
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
             ClientSize = new Size(660, 120);
-            Location = LoadPosition(); // posizione salvata, altrimenti sopra l'icona tray
-            BackColor = Color.Magenta; // colore chiave: diventa trasparente
+            Location = LoadPosition(); // saved position, otherwise above the tray icon
+            BackColor = Color.Magenta; // key color: becomes transparent
             ShowInTaskbar = true;
             MaximizeBox = false;
             MinimizeBox = false;
 
             _menu = new ContextMenuStrip();
 
-            // Slider trasparenza: agisce in tempo reale sull'alpha della finestra
+            // Transparency slider: acts in real time on the window alpha
             var labelItem = new ToolStripMenuItem("Trasparenza finestra") { Enabled = false };
             var slider = new TrackBar
             {
@@ -112,7 +112,7 @@ namespace WinWeather
                 SetLayeredWindowAttributes(Handle, 0x00FF00FF, (byte)slider.Value, 0x1 | 0x2);
             var sliderHost = new ToolStripControlHost(slider) { AutoSize = false, Width = 200, Height = 32 };
 
-            // Voce attivabile per l'avvio automatico con Windows
+            // Toggleable item for auto-start with Windows
             var autoStartItem = new ToolStripMenuItem("Avvio automatico")
             {
                 CheckOnClick = true,
@@ -120,7 +120,7 @@ namespace WinWeather
             };
             autoStartItem.Click += (s, e) => SetAutoStart(autoStartItem.Checked);
 
-            // Voce info: mostra il numero di release
+            // Info item: shows the release number
             var infoItem = new ToolStripMenuItem("Info");
             infoItem.Click += (s, e) => MessageBox.Show(
                 "WinWeather\nRelease 1.0\nMeteo: Open-Meteo",
@@ -147,42 +147,42 @@ namespace WinWeather
             MouseUp += Panel_MouseUp;
             Paint += Form_Paint;
 
-            // Icona a sole nella tray bar: click = mostra/nasconde la finestra
+            // Sun icon in the tray bar: click = shows/hides the window
             _tray = new NotifyIcon
             {
                 Icon = CreateSunIcon(),
                 Text = "WinWeather",
                 Visible = true
             };
-            // Click sinistro = mostra/nasconde finestra; click destro = menu
+            // Left click = shows/hides window; right click = menu
             _tray.MouseClick += (s, e) =>
             {
                 if (e.Button == MouseButtons.Left) ToggleWindow();
                 else if (e.Button == MouseButtons.Right)
                 {
-                    // Tasto destro di nuovo con menu aperto: lo chiude.
-                    // Se il menu si è appena chiuso (stesso click), non riaprirlo.
+                    // Right click again with the menu open: closes it.
+                    // If the menu just closed (same click), do not reopen it.
                     bool justClosed = (DateTime.Now - _menuClosedAt).TotalMilliseconds < 500;
                     if (_menu.Visible) _menu.Close();
                     else if (!justClosed) { _menu.Show(Cursor.Position); _menu.Focus(); SetForegroundWindow(_menu.Handle); }
                 }
             };
             _menu.Closed += (s, e) => _menuClosedAt = DateTime.Now;
-            // ESC chiude il menu
+            // ESC closes the menu
             _menu.KeyDown += (s, e) => { if (e.KeyCode == Keys.Escape) _menu.Close(); };
 
-            // All'avvio l'app parte ridotta a icona: la finestra non viene mostrata
+            // At startup the app starts minimized to the tray: the window is not shown
             FetchWeather();
         }
 
-        // Impedisce la mostra iniziale della finestra (parte nella tray bar)
+        // Prevents the initial window show (starts in the tray bar)
         protected override void SetVisibleCore(bool value)
         {
             if (_startHidden && value) value = false;
             base.SetVisibleCore(value);
         }
 
-        // Mostra la finestra (usata quando si tenta un secondo avvio)
+        // Shows the window (used when a second launch is attempted)
         public void ShowWindow()
         {
             _startHidden = false;
@@ -204,7 +204,7 @@ namespace WinWeather
             }
             else
             {
-                // Se mai spostata dall'utente: riapparisce sopra l'icona del sole nella tray bar
+                // If never moved by the user: reappears above the sun icon in the tray bar
                 if (!_hasSavedPos) Location = ComputeTrayAnchorPosition();
                 Show();
                 WindowState = FormWindowState.Normal;
@@ -212,7 +212,7 @@ namespace WinWeather
             }
         }
 
-        // Icona del sole disegnata con GDI+ (stile delle icone meteo del widget)
+        // Sun icon drawn with GDI+ (style of the widget's weather icons)
         private static Icon CreateSunIcon()
         {
             using (var bmp = new Bitmap(32, 32))
@@ -229,7 +229,7 @@ namespace WinWeather
             get
             {
                 var cp = base.CreateParams;
-                cp.ExStyle |= 0x00080000; // WS_EX_LAYERED: richiesto da UpdateLayeredWindow
+                cp.ExStyle |= 0x00080000; // WS_EX_LAYERED: required by UpdateLayeredWindow
                 return cp;
             }
         }
@@ -237,7 +237,7 @@ namespace WinWeather
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
-            // Color key magenta (angoli arrotondati trasparenti) + alpha uniforme (effetto vetro)
+            // Magenta color key (transparent rounded corners) + uniform alpha (glass effect)
             SetLayeredWindowAttributes(Handle, 0x00FF00FF, 215, 0x1 | 0x2); // LWA_COLORKEY | LWA_ALPHA
         }
 
@@ -249,13 +249,13 @@ namespace WinWeather
             RenderWidget(e.Graphics);
         }
 
-        // ---------- Recupero meteo ----------
+        // ---------- Weather retrieval ----------
 
         private void FetchWeather()
         {
             ThreadPool.QueueUserWorkItem(_ =>
             {
-                double lat = 41.8919, lon = 12.5113; // fallback: Roma
+                double lat = 41.8919, lon = 12.5113; // fallback: Rome
                 string place = "Roma";
                 try
                 {
@@ -268,7 +268,7 @@ namespace WinWeather
                     if (la != null && double.TryParse(la, NumberStyles.Any, CultureInfo.InvariantCulture, out tmp)) lat = tmp;
                     if (lo != null && double.TryParse(lo, NumberStyles.Any, CultureInfo.InvariantCulture, out tmp)) lon = tmp;
                 }
-                catch { /* mantieni fallback */ }
+                catch { /* keep fallback */ }
 
                 try
                 {
@@ -308,7 +308,7 @@ namespace WinWeather
                 }
                 finally
                 {
-                    // All'avvio la finestra è nascosta: il handle potrebbe non esistere ancora
+                    // At startup the window is hidden: the handle may not exist yet
                     if (IsHandleCreated)
                         BeginInvoke((MethodInvoker)delegate { Invalidate(); });
                 }
@@ -368,7 +368,7 @@ namespace WinWeather
             return list.ToArray();
         }
 
-        // ---------- Descrizioni meteo (codici WMO) ----------
+        // ---------- Weather descriptions (WMO codes) ----------
 
         private static string Describe(int code)
         {
@@ -388,14 +388,14 @@ namespace WinWeather
             return "Variabile";
         }
 
-        // ---------- Disegno ----------
+        // ---------- Drawing ----------
 
         private void RenderWidget(Graphics g)
         {
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
 
-            // Sfondo arrotondato semi-trasparente
+            // Semi-transparent rounded background
             var rect = new Rectangle(0, 0, ClientSize.Width - 1, ClientSize.Height - 1);
             using (var path = RoundedRect(rect, 18))
             using (var bg = new SolidBrush(Color.FromArgb(255, 22, 26, 38)))
@@ -421,7 +421,7 @@ namespace WinWeather
                 return;
             }
 
-            // Intestazione
+            // Header
             using (var titleFont = new Font("Segoe UI Semibold", 9.5F))
             using (var titleBrush = new SolidBrush(Color.White))
             using (var subFont = new Font("Segoe UI", 7.5F))
@@ -433,7 +433,7 @@ namespace WinWeather
                 g.DrawString(sub, subFont, subBrush, ClientSize.Width - 16 - subSize.Width, 9);
             }
 
-            // Colonne dei giorni
+            // Day columns
             int n = Math.Min(7, _codes.Length);
             int colWidth = (ClientSize.Width - 24) / n;
             int top = 28;
@@ -452,18 +452,18 @@ namespace WinWeather
                     int x = 12 + i * colWidth;
                     var center = new PointF(x + colWidth / 2f, 0);
 
-                    // Nome giorno
+                    // Day name
                     var daySize = g.MeasureString(_dayNames[i], dayFont);
                     g.DrawString(_dayNames[i], dayFont, dayBrush, center.X - daySize.Width / 2, top);
-                    // Data
+                    // Date
                     var dateSize = g.MeasureString(_dates[i], dateFont);
                     g.DrawString(_dates[i], dateFont, dateBrush, center.X - dateSize.Width / 2, top + 14);
 
-                    // Icona
+                    // Icon
                     var iconRect = new RectangleF(x + colWidth / 2f - 16, top + 28, 32, 32);
                     DrawIcon(g, _codes[i], iconRect);
 
-                    // Temperature
+                    // Temperatures
                     string tmax = Math.Round(_tmax[i]).ToString("0") + "°";
                     string tmin = Math.Round(_tmin[i]).ToString("0") + "°";
                     var tSize = g.MeasureString(tmax + " / " + tmin, tempFont);
@@ -474,13 +474,13 @@ namespace WinWeather
                     float wSep = g.MeasureString(" / ", tempFont).Width;
                     g.DrawString(tmin, tempFont, minBrush, tx + wMax + wSep, top + 62);
 
-                    // Separatore verticale
+                    // Vertical separator
                     if (i > 0)
                         g.DrawLine(sepPen, x - 1, top + 2, x - 1, top + 78);
                 }
             }
 
-            // Suggerimento menu contestuale
+            // Context menu hint
             using (var hintFont = new Font("Segoe UI", 6.5F))
             using (var hintBrush = new SolidBrush(Color.FromArgb(110, 125, 150)))
                 g.DrawString("Trascina per spostare · Menu: tasto destro sull'icona tray", hintFont, hintBrush, 16, ClientSize.Height - 14);
@@ -508,7 +508,7 @@ namespace WinWeather
             return path;
         }
 
-        // ---------- Icone meteo (disegnate con GDI+) ----------
+        // ---------- Weather icons (drawn with GDI+) ----------
 
         private static void DrawIcon(Graphics g, int code, RectangleF r)
         {
@@ -545,7 +545,7 @@ namespace WinWeather
                 return;
             }
 
-            // Pioggia, neve, temporale: nuvola + effetti
+            // Rain, snow, thunderstorm: cloud + effects
             DrawCloud(g, cx, cy - r.Height * 0.12f, r.Width * 0.66f, Color.FromArgb(150, 165, 190));
 
             if ((code >= 51 && code <= 67) || code == 80 || code == 81 || code == 82)
@@ -577,7 +577,7 @@ namespace WinWeather
             }
             else if (code >= 95)
             {
-                // Fulmine
+                // Lightning bolt
                 var pts = new PointF[]
                 {
                     new PointF(cx + 2, cy + r.Height * 0.08f),
@@ -623,7 +623,7 @@ namespace WinWeather
             }
         }
 
-        // ---------- Interazione ----------
+        // ---------- Interaction ----------
 
         private void Panel_MouseDown(object sender, MouseEventArgs e)
         {
@@ -647,11 +647,11 @@ namespace WinWeather
             if (_dragging)
             {
                 _dragging = false;
-                SavePosition(); // memorizza la nuova posizione (registry)
+                SavePosition(); // store the new position (registry)
             }
         }
 
-        // ---------- Posizione finestra e avvio automatico ----------
+        // ---------- Window position and auto-start ----------
 
         private static readonly string SettingsPath = "Software\\WinWeather";
         private const string RunPath = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -669,14 +669,14 @@ namespace WinWeather
                         var wa = Screen.PrimaryScreen.WorkingArea;
                         int x = (int)(int)k.GetValue("X");
                         int y = (int)(int)k.GetValue("Y");
-                        // se la risoluzione è cambiata, tieni la finestra completamente visibile
+                        // if the resolution changed, keep the window fully visible
                         x = Math.Max(wa.Left, Math.Min(x, wa.Right - ClientSize.Width));
                         y = Math.Max(wa.Top, Math.Min(y, wa.Bottom - ClientSize.Height));
                         return new Point(x, y);
                     }
                 }
             }
-            catch { /* usa il default */ }
+            catch { /* use the default */ }
             return ComputeTrayAnchorPosition();
         }
 
@@ -691,17 +691,17 @@ namespace WinWeather
                     k.SetValue("Y", Location.Y, RegistryValueKind.DWord);
                 }
             }
-            catch { /* non critico */ }
+            catch { /* not critical */ }
         }
 
-        // Posizione sopra l'icona del sole nella tray bar (area di notifica),
-        // con clamp: la finestra resta sempre completamente visibile,
-        // anche a risoluzioni basse o con l'icona vicina al bordo destro.
+        // Position above the sun icon in the tray bar (notification area),
+        // with clamping: the window always stays fully visible,
+        // even at low resolutions or with the icon close to the right edge.
         private Point ComputeTrayAnchorPosition()
         {
             var wa = Screen.PrimaryScreen.WorkingArea;
             int right = wa.Right;
-            int top = wa.Bottom; // bordo superiore della taskbar
+            int top = wa.Bottom; // top edge of the taskbar
             try
             {
                 IntPtr tray = FindWindow("Shell_TrayWnd", null);
@@ -717,7 +717,7 @@ namespace WinWeather
                     top = tr.Top;
                 }
             }
-            catch { /* fallback: angolo in basso a destra */ }
+            catch { /* fallback: bottom-right corner */ }
 
             int x = right - ClientSize.Width;
             int y = top - ClientSize.Height - 8;
@@ -763,7 +763,7 @@ namespace WinWeather
                     else k.DeleteValue(AppName, false);
                 }
             }
-            catch { /* non critico */ }
+            catch { /* not critical */ }
         }
 
     }
