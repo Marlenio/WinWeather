@@ -1,0 +1,26 @@
+@'
+# Compiled executables
+*.exe
+*.dll
+*.pdb
+
+# Build directories
+bin/
+obj/
+Debug/
+Release/
+
+# Visual Studio
+.vs/
+*.user
+*.suo
+
+# Temporary files
+*.tmp
+*.bak
+*.log
+
+# Windows system files
+Thumbs.db
+Desktop.ini
+'@ | Set-Content -Path ".gitignore" -Encoding ASCII
