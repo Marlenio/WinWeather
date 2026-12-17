@@ -44,7 +44,7 @@ C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /
 ## Installation / distribution
 
 - Executable: `C:\Program Files\WinWeather\WinWeather.exe`
-- Sources and resources (`Program.cs`, `WinWeather.ico`, `README.md`): `D:\Nextcloud\Software_&_Driver\Windows\WinWeather (by Strata & Qwen4)`
+- Sources and resources (`Program.cs`, `WinWeather.ico`, `README.md`)
 
 ## Project files
 
