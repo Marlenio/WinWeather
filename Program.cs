@@ -90,6 +90,10 @@ namespace WinWeather
         private bool _hasSavedPos; // true if the user moved the window
         private DateTime _menuClosedAt = DateTime.MinValue; // for toggling the tray menu
 
+        // Manually selected location (null = automatic via IP)
+        private string _placeName = null;
+        private double _placeLat, _placeLon;
+
         public MainForm()
         {
             Text = "WinWeather";
@@ -102,6 +106,8 @@ namespace WinWeather
             ShowInTaskbar = true;
             MaximizeBox = false;
             MinimizeBox = false;
+            TopMost = LoadTopMost(); // restore "always on top" preference
+            LoadSavedLocation();
 
             _menu = new ContextMenuStrip();
 
@@ -134,10 +140,22 @@ namespace WinWeather
             };
             autoStartItem.Click += (s, e) => SetAutoStart(autoStartItem.Checked);
 
+            // Location picker: choose a specific place via Open-Meteo geocoding
+            var placeItem = new ToolStripMenuItem("Scegli località…");
+            placeItem.Click += (s, e) => ShowLocationDialog();
+
+            // Toggleable item: keep the window always on top of other windows
+            var topMostItem = new ToolStripMenuItem("Sempre in primo piano")
+            {
+                CheckOnClick = true,
+                Checked = LoadTopMost()
+            };
+            topMostItem.Click += (s, e) => { TopMost = topMostItem.Checked; SaveTopMost(topMostItem.Checked); };
+
             // Info item: shows the release number
             var infoItem = new ToolStripMenuItem("Info");
             infoItem.Click += (s, e) => MessageBox.Show(
-                "WinWeather\nRelease 1.0\nMeteo: Open-Meteo",
+                "WinWeather\nRelease 1.1.0\nMeteo: Open-Meteo",
                 "Info", MessageBoxButtons.OK, MessageBoxIcon.Information);
 
             var exitItem = new ToolStripMenuItem("Esci");
@@ -152,6 +170,8 @@ namespace WinWeather
             _menu.Items.Add(sliderHost);
             _menu.Items.Add(new ToolStripSeparator());
             _menu.Items.Add(autoStartItem);
+            _menu.Items.Add(placeItem);
+            _menu.Items.Add(topMostItem);
             _menu.Items.Add(infoItem);
             _menu.Items.Add(new ToolStripSeparator());
             _menu.Items.Add(exitItem);
@@ -269,20 +289,30 @@ namespace WinWeather
         {
             ThreadPool.QueueUserWorkItem(_ =>
             {
-                double lat = 41.8919, lon = 12.5113; // fallback: Rome
-                string place = "Roma";
-                try
+                double lat, lon;
+                string place;
+                if (_placeName != null)
                 {
-                    string geo = Download("https://ipapi.co/json/");
-                    string city = MatchValue(geo, "city");
-                    string la = MatchValue(geo, "latitude");
-                    string lo = MatchValue(geo, "longitude");
-                    if (city != null && city.Length > 0) place = city;
-                    double tmp;
-                    if (la != null && double.TryParse(la, NumberStyles.Any, CultureInfo.InvariantCulture, out tmp)) lat = tmp;
-                    if (lo != null && double.TryParse(lo, NumberStyles.Any, CultureInfo.InvariantCulture, out tmp)) lon = tmp;
+                    // Manually selected location
+                    lat = _placeLat; lon = _placeLon; place = _placeName;
                 }
-                catch { /* keep fallback */ }
+                else
+                {
+                    lat = 41.8919; lon = 12.5113; // fallback: Rome
+                    place = "Roma";
+                    try
+                    {
+                        string geo = Download("https://ipapi.co/json/");
+                        string city = MatchValue(geo, "city");
+                        string la = MatchValue(geo, "latitude");
+                        string lo = MatchValue(geo, "longitude");
+                        if (city != null && city.Length > 0) place = city;
+                        double tmp;
+                        if (la != null && double.TryParse(la, NumberStyles.Any, CultureInfo.InvariantCulture, out tmp)) lat = tmp;
+                        if (lo != null && double.TryParse(lo, NumberStyles.Any, CultureInfo.InvariantCulture, out tmp)) lon = tmp;
+                    }
+                    catch { /* keep fallback */ }
+                }
 
                 try
                 {
@@ -333,7 +363,7 @@ namespace WinWeather
         {
             using (var wc = new WebClient())
             {
-                wc.Headers.Add("User-Agent", "WinWeather/1.0");
+                wc.Headers.Add("User-Agent", "WinWeather/1.1");
                 return wc.DownloadString(url);
             }
         }
@@ -665,6 +695,154 @@ namespace WinWeather
             }
         }
 
+        // ---------- Location picker (Open-Meteo geocoding) ----------
+
+        // Opens the location dialog; on confirmation saves the choice and refreshes the forecast
+        private void ShowLocationDialog()
+        {
+            using (var dlg = new LocationForm())
+            {
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                if (dlg.SelectedPlace != null)
+                {
+                    LocationForm.Place p = dlg.SelectedPlace.Value;
+                    _placeName = p.Name;
+                    _placeLat = p.Lat;
+                    _placeLon = p.Lon;
+                    SaveLocation(_placeName, _placeLat, _placeLon);
+                }
+                else
+                {
+                    _placeName = null; // back to automatic (IP) location
+                    ClearLocation();
+                }
+                _loading = true;
+                _error = "";
+                if (IsHandleCreated) Invalidate();
+                FetchWeather();
+            }
+        }
+
+        // Parse geocoding results: each result object is flat (no nesting).
+        // Note: latitude/longitude are numbers (unquoted), name/country are strings.
+        private static string[][] ParseGeocoding(string json)
+        {
+            var list = new System.Collections.Generic.List<string[]>();
+            foreach (Match m in Regex.Matches(json, "\\{[^{}]*\\}"))
+            {
+                string name = MatchValue(m.Value, "name");
+                string la = MatchNumber(m.Value, "latitude");
+                string lo = MatchNumber(m.Value, "longitude");
+                if (name == null || la == null || lo == null) continue;
+                string country = MatchValue(m.Value, "country");
+                list.Add(new string[] { name, la, lo, country ?? "" });
+            }
+            return list.ToArray();
+        }
+
+        // Extracts a numeric JSON value (with or without quotes)
+        private static string MatchNumber(string json, string key)
+        {
+            var m = Regex.Match(json, "\"" + key + "\"\\s*:\\s*\"?(-?[0-9.]+)\"?");
+            return m.Success ? m.Groups[1].Value : null;
+        }
+
+        // Small dialog: search a place via the Open-Meteo geocoding API
+        private class LocationForm : Form
+        {
+            public struct Place { public string Name; public double Lat; public double Lon; }
+            public Place? SelectedPlace; // null + UseAuto = back to IP location
+            public bool UseAuto;
+
+            private readonly TextBox _search;
+            private readonly ListBox _list;
+            private string[][] _results; // name, lat, lon, country
+
+            public LocationForm()
+            {
+                Text = "Scegli località";
+                FormBorderStyle = FormBorderStyle.FixedDialog;
+                MaximizeBox = false;
+                MinimizeBox = false;
+                StartPosition = FormStartPosition.CenterParent;
+                ClientSize = new Size(360, 290);
+                ShowInTaskbar = false;
+
+                var label = new Label { Text = "Cerca una località:", Location = new Point(12, 12), AutoSize = true };
+                _search = new TextBox { Location = new Point(12, 32), Width = 262 };
+                var searchBtn = new Button { Text = "Cerca", Location = new Point(280, 30), Size = new Size(68, 26) };
+                _list = new ListBox { Location = new Point(12, 64), Size = new Size(336, 160) };
+                var autoBtn = new Button { Text = "Località automatica (IP)", Location = new Point(12, 234), Size = new Size(200, 28) };
+                var cancelBtn = new Button { Text = "Annulla", DialogResult = DialogResult.Cancel, Location = new Point(278, 234), Size = new Size(70, 28) };
+
+                searchBtn.Click += (s, e) => Search();
+                _search.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter) Search(); };
+                autoBtn.Click += (s, e) => { UseAuto = true; DialogResult = DialogResult.OK; Close(); };
+                _list.DoubleClick += (s, e) => ConfirmSelection();
+
+                Controls.Add(label);
+                Controls.Add(_search);
+                Controls.Add(searchBtn);
+                Controls.Add(_list);
+                Controls.Add(autoBtn);
+                Controls.Add(cancelBtn);
+                AcceptButton = searchBtn;
+                CancelButton = cancelBtn;
+            }
+
+            private void Search()
+            {
+                string query = _search.Text.Trim();
+                if (query.Length == 0) return;
+                _results = null;
+                _list.Items.Clear();
+                _list.Items.Add("Ricerca in corso…");
+                ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    string[][] results = null;
+                    try
+                    {
+                        string url = "https://geocoding-api.open-meteo.com/v1/search?name=" +
+                            Uri.EscapeDataString(query) + "&count=10&language=it&format=json";
+                        results = ParseGeocoding(Download(url));
+                    }
+                    catch { }
+                    try
+                    {
+                        BeginInvoke((MethodInvoker)delegate
+                        {
+                            _list.Items.Clear();
+                            if (results == null || results.Length == 0)
+                            {
+                                _list.Items.Add("Nessun risultato");
+                            }
+                            else
+                            {
+                                _results = results;
+                                foreach (var r in results)
+                                    _list.Items.Add(r[0] + (r[3].Length > 0 ? " (" + r[3] + ")" : ""));
+                            }
+                        });
+                    }
+                    catch { }
+                });
+            }
+
+            private void ConfirmSelection()
+            {
+                int i = _list.SelectedIndex;
+                if (_results == null || i < 0 || i >= _results.Length) return;
+                SelectedPlace = new Place
+                {
+                    Name = _results[i][0],
+                    Lat = double.Parse(_results[i][1], CultureInfo.InvariantCulture),
+                    Lon = double.Parse(_results[i][2], CultureInfo.InvariantCulture)
+                };
+                DialogResult = DialogResult.OK;
+                Close();
+            }
+        }
+
         // ---------- Window position and auto-start ----------
 
         private static readonly string SettingsPath = "Software\\WinWeather";
@@ -776,6 +954,80 @@ namespace WinWeather
                     if (on) k.SetValue(AppName, "\"" + Application.ExecutablePath + "\"");
                     else k.DeleteValue(AppName, false);
                 }
+            }
+            catch { /* not critical */ }
+        }
+
+        // ---------- Saved location and always-on-top preference ----------
+
+        // Restore the manually selected location (if any)
+        private void LoadSavedLocation()
+        {
+            try
+            {
+                using (var k = Registry.CurrentUser.OpenSubKey(SettingsPath))
+                {
+                    if (k == null) return;
+                    string pn = k.GetValue("PlaceName") as string;
+                    double la, lo;
+                    if (pn != null && pn.Length > 0
+                        && double.TryParse(k.GetValue("PlaceLat") as string, NumberStyles.Any, CultureInfo.InvariantCulture, out la)
+                        && double.TryParse(k.GetValue("PlaceLon") as string, NumberStyles.Any, CultureInfo.InvariantCulture, out lo))
+                    {
+                        _placeName = pn;
+                        _placeLat = la;
+                        _placeLon = lo;
+                    }
+                }
+            }
+            catch { /* use automatic location */ }
+        }
+
+        private static void SaveLocation(string name, double lat, double lon)
+        {
+            try
+            {
+                using (var k = Registry.CurrentUser.CreateSubKey(SettingsPath))
+                {
+                    k.SetValue("PlaceName", name, RegistryValueKind.String);
+                    k.SetValue("PlaceLat", lat.ToString(CultureInfo.InvariantCulture), RegistryValueKind.String);
+                    k.SetValue("PlaceLon", lon.ToString(CultureInfo.InvariantCulture), RegistryValueKind.String);
+                }
+            }
+            catch { /* not critical */ }
+        }
+
+        private static void ClearLocation()
+        {
+            try
+            {
+                using (var k = Registry.CurrentUser.OpenSubKey(SettingsPath, true))
+                {
+                    if (k == null) return;
+                    k.DeleteValue("PlaceName", false);
+                    k.DeleteValue("PlaceLat", false);
+                    k.DeleteValue("PlaceLon", false);
+                }
+            }
+            catch { /* not critical */ }
+        }
+
+        private static bool LoadTopMost()
+        {
+            try
+            {
+                using (var k = Registry.CurrentUser.OpenSubKey(SettingsPath))
+                    return k != null && "1".Equals(k.GetValue("TopMost") as string);
+            }
+            catch { return false; }
+        }
+
+        private static void SaveTopMost(bool on)
+        {
+            try
+            {
+                using (var k = Registry.CurrentUser.CreateSubKey(SettingsPath))
+                    k.SetValue("TopMost", on ? "1" : "0", RegistryValueKind.String);
             }
             catch { /* not critical */ }
         }
