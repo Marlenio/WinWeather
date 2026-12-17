@@ -105,20 +105,25 @@ namespace WinWeather
 
             _menu = new ContextMenuStrip();
 
-            // Transparency slider: acts in real time on the window alpha
-            var labelItem = new ToolStripMenuItem("Trasparenza finestra") { Enabled = false };
+            // Transparency slider: 0-100 scale (0 = opaque, 100 = most transparent)
+            var labelItem = new ToolStripMenuItem("Trasparenza finestra: 20%") { Enabled = false };
             var slider = new TrackBar
             {
-                Minimum = 50,
-                Maximum = 255,
-                Value = 215,
+                Minimum = 0,
+                Maximum = 100,
+                Value = 20,
                 TickStyle = TickStyle.None,
                 AutoSize = false,
                 Width = 190,
                 Height = 28
             };
             slider.ValueChanged += (s, e) =>
-                SetLayeredWindowAttributes(Handle, 0x00FF00FF, (byte)slider.Value, 0x1 | 0x2);
+            {
+                // Map 0-100 to alpha 255-50 (never fully invisible)
+                byte alpha = (byte)(255 - slider.Value * 205 / 100);
+                SetLayeredWindowAttributes(Handle, 0x00FF00FF, alpha, 0x1 | 0x2);
+                labelItem.Text = "Trasparenza finestra: " + slider.Value + "%";
+            };
             var sliderHost = new ToolStripControlHost(slider) { AutoSize = false, Width = 200, Height = 32 };
 
             // Toggleable item for auto-start with Windows
