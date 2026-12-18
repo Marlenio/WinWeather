@@ -8,99 +8,203 @@
 // https://www.apache.org/licenses/LICENSE-2.0
 
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Globalization;
+using System.IO;
 using System.Net;
-using Microsoft.Win32;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 namespace WinWeather
 {
     static class Program
     {
-        // Names for single-instance (per-user scope)
+        // Names for single-instance (per-session scope)
         private const string MutexName = "WinWeather_SingleInstance";
         private const string ShowEventName = "WinWeather_Show";
+        private const string ExitEventName = "WinWeather_Exit";
 
         [STAThread]
-        static void Main()
+        static void Main(string[] args)
         {
-            // Single instance: if already running, do not start a second copy.
-            bool createdNew;
-            using (Mutex mutex = new Mutex(true, MutexName, out createdNew))
+            // The events are created BEFORE the mutex check: a second process can always
+            // signal the running one, even if it starts while this one is still starting up.
+            using (EventWaitHandle show = new EventWaitHandle(false, EventResetMode.AutoReset, ShowEventName))
+            using (EventWaitHandle exit = new EventWaitHandle(false, EventResetMode.AutoReset, ExitEventName))
             {
-                if (!createdNew)
+                bool createdNew;
+                using (Mutex mutex = new Mutex(true, MutexName, out createdNew))
                 {
-                    // Ask the active instance to show itself, then exit.
-                    try
+                    bool esci = args != null && Array.IndexOf(args, "--esci") >= 0;
+
+                    if (!createdNew)
                     {
-                        using (EventWaitHandle show = EventWaitHandle.OpenExisting(ShowEventName))
-                            show.Set();
+                        // Already running: ask it to show itself, or to close with "--esci".
+                        if (esci) exit.Set(); else show.Set();
+                        return;
                     }
-                    catch { }
-                    return;
-                }
+                    if (esci) return; // no instance running: nothing to close
 
-                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | SecurityProtocolType.Tls11 | SecurityProtocolType.Tls;
-                Application.EnableVisualStyles();
-                Application.SetCompatibleTextRenderingDefault(false);
+                    // Must run before any window is created: crisp text on 125%/150% displays.
+                    // System DPI aware: the widget scales its own layout (see MainForm.S()).
+                    try { SetProcessDPIAware(); } catch { }
 
-                using (EventWaitHandle show = new EventWaitHandle(false, EventResetMode.AutoReset, ShowEventName))
-                {
-                    MainForm form = new MainForm();
-                    ThreadPool.QueueUserWorkItem(delegate
-                    {
-                        while (true)
-                        {
-                            show.WaitOne();
-                            try { form.BeginInvoke((Action)form.ShowWindow); } catch { }
-                        }
-                    });
-                    Application.Run(form);
+                    // TLS 1.2, plus TLS 1.3 when the runtime supports it.
+                    // SecurityProtocolType.SystemDefault must NOT be used: the setter accepts it,
+                    // but the handshake then fails with "invalid SslProtocolType" on this runtime.
+                    ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+                    try { ServicePointManager.SecurityProtocol |= (SecurityProtocolType)12288; } catch { } // 12288 = TLS 1.3
+
+                    Application.EnableVisualStyles();
+                    Application.SetCompatibleTextRenderingDefault(false);
+
+                    // The widget must never die silently: failures go to the log file.
+                    Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+                    Application.ThreadException += (s, e) => MainForm.Log("UI thread: " + e.Exception);
+                    AppDomain.CurrentDomain.UnhandledException += (s, e) => MainForm.Log("Domain: " + e.ExceptionObject);
+
+                    using (MainForm form = new MainForm(show, exit))
+                        Application.Run(form);
                 }
             }
         }
+
+        [DllImport("user32.dll")]
+        private static extern bool SetProcessDPIAware();
     }
 
     public class MainForm : Form
     {
+        public const string Version = "1.1.1";
+
+        // ---------- Registry / log ----------
+        private static readonly string SettingsPath = "Software\\WinWeather";
+        private const string RunPath = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+        private const string AppName = "WinWeather";
+        private static readonly string LogPath = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WinWeather", "log.txt");
+        private static readonly object LogGate = new object();
+
+        // ---------- Geometry: design values at 96 dpi, then scaled ----------
+        private const int DesignWidth = 660;
+        private const int DesignHeight = 120;
+        private static readonly float DpiScale = GetSystemScale();
+
+        private static int S(float designValue) { return (int)Math.Round(designValue * DpiScale); }
+
+        private static float GetSystemScale()
+        {
+            try
+            {
+                using (var g = Graphics.FromHwnd(IntPtr.Zero))
+                {
+                    float dpi = g.DpiY;
+                    if (dpi >= 96f) return dpi / 96f;
+                }
+            }
+            catch { }
+            return 1f;
+        }
+
+        // ---------- Cached GDI+ resources (created once, not per Paint) ----------
+        private static readonly Font FontTitle = new Font("Segoe UI Semibold", 9.5f * DpiScale);
+        private static readonly Font FontSub = new Font("Segoe UI", 7.5f * DpiScale);
+        private static readonly Font FontDay = new Font("Segoe UI Semibold", 8.5f * DpiScale);
+        private static readonly Font FontDate = new Font("Segoe UI", 7f * DpiScale);
+        private static readonly Font FontTemp = new Font("Segoe UI Semibold", 9f * DpiScale);
+        private static readonly Font FontHint = new Font("Segoe UI", 6.5f * DpiScale);
+        private static readonly Font FontCenter = new Font("Segoe UI", 10f * DpiScale);
+
+        private static readonly Brush BrushBg = new SolidBrush(Color.FromArgb(255, 22, 26, 38));
+        private static readonly Pen PenBorder = new Pen(Color.FromArgb(110, 140, 180), 1.5f * DpiScale);
+        private static readonly Brush BrushWhite = new SolidBrush(Color.White);
+        private static readonly Brush BrushSub = new SolidBrush(Color.FromArgb(160, 175, 200));
+        private static readonly Brush BrushDate = new SolidBrush(Color.FromArgb(150, 165, 190));
+        private static readonly Brush BrushMax = new SolidBrush(Color.FromArgb(255, 210, 90));
+        private static readonly Brush BrushMin = new SolidBrush(Color.FromArgb(130, 180, 230));
+        private static readonly Brush BrushHint = new SolidBrush(Color.FromArgb(110, 125, 150));
+        private static readonly Brush BrushWarn = new SolidBrush(Color.FromArgb(255, 176, 120));
+        private static readonly Pen PenSeparator = new Pen(Color.FromArgb(50, 70, 100), 1f * DpiScale);
+        // GenericTypographic: no extra layout padding, so the centering is optically correct
+        private static readonly StringFormat Typo = new StringFormat(StringFormat.GenericTypographic);
+
+        // ---------- Layered window ----------
+        private const int ColorKey = 0x00FF00FF;   // magenta: becomes transparent
+        private const int LWA_COLORKEY = 0x1;
+        private const int LWA_ALPHA = 0x2;
+
+        // ---------- Menu / timers ----------
         private readonly ContextMenuStrip _menu;
+        private readonly System.Windows.Forms.Timer _pollTimer;
+        private readonly EventWaitHandle _showEvent;
+        private readonly EventWaitHandle _exitEvent;
 
-        // Weather data (7 days: today + 6)
-        private string[] _dayNames;
-        private string[] _dates;
-        private int[] _codes;
-        private double[] _tmax;
-        private double[] _tmin;
-        private string _place = "";
-        private string _error = "";
-        private bool _loading = true;
+        // ---------- Weather state ----------
+        // Immutable snapshot: built on the worker thread and published with ONE assignment,
+        // so Paint can never see a half-updated set of arrays.
+        private sealed class WeatherData
+        {
+            public readonly string[] DayNames;
+            public readonly string[] Dates;
+            public readonly int[] Codes;
+            public readonly double[] Tmax;
+            public readonly double[] Tmin;
+            public readonly string Place;
+            public WeatherData(string[] dayNames, string[] dates, int[] codes, double[] tmax, double[] tmin, string place)
+            {
+                DayNames = dayNames; Dates = dates; Codes = codes;
+                Tmax = tmax; Tmin = tmin; Place = place;
+            }
+        }
 
-        // Window dragging
+        private volatile WeatherData _data;
+        private volatile bool _loading = true;
+        private volatile bool _fetching;
+        private volatile string _error = "";
+        private volatile int _refreshMinutes = 30;
+        private long _nextFetchTicks;      // read/written through Interlocked
+        private string _trayTip;           // read/written through Interlocked
+
+        // ---------- Window dragging ----------
         private bool _dragging;
         private Point _dragStart;
 
-        // Tray bar: sun icon, click shows/hides the window
+        // ---------- Tray bar ----------
         private NotifyIcon _tray;
         private bool _startHidden = true;
-        private bool _hasSavedPos; // true if the user moved the window
+        private bool _hasSavedPos;              // true if the user moved the window
         private DateTime _menuClosedAt = DateTime.MinValue; // for toggling the tray menu
 
-        // Manually selected location (null = automatic via IP)
+        // ---------- Preferences ----------
+        private int _transparency = 20;         // 0 = opaque, 100 = most transparent
+        private bool _settingsDirty;            // sliders save with a small delay
+
+        // ---------- Manually selected location (null = automatic via IP) ----------
         private string _placeName = null;
         private double _placeLat, _placeLon;
 
-        public MainForm()
+        public MainForm(EventWaitHandle showEvent, EventWaitHandle exitEvent)
         {
+            _showEvent = showEvent;
+            _exitEvent = exitEvent;
+
+            AutoScaleMode = AutoScaleMode.None; // the widget scales itself (see S())
+            DoubleBuffered = true;              // no flicker while dragging
+
+            _transparency = LoadTransparency();
+            _refreshMinutes = LoadRefreshMinutes();
+
             Text = "WinWeather";
             Icon = CreateSunIcon(); // same sun icon as the tray bar (also in the taskbar)
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
-            ClientSize = new Size(660, 120);
+            ClientSize = new Size(S(DesignWidth), S(DesignHeight));
             Location = LoadPosition(); // saved position, otherwise above the tray icon
             BackColor = Color.Magenta; // key color: becomes transparent
             ShowInTaskbar = true;
@@ -109,28 +213,80 @@ namespace WinWeather
             TopMost = LoadTopMost(); // restore "always on top" preference
             LoadSavedLocation();
 
-            _menu = new ContextMenuStrip();
+            _menu = BuildMenu();
+
+            MouseDown += Panel_MouseDown;
+            MouseMove += Panel_MouseMove;
+            MouseUp += Panel_MouseUp;
+            Paint += Form_Paint;
+
+            // Sun icon in the tray bar: click = shows/hides the window
+            _tray = new NotifyIcon
+            {
+                Icon = CreateSunIcon(),
+                Text = "WinWeather",
+                Visible = true
+            };
+            _tray.MouseClick += Tray_MouseClick;
+
+            // Single UI-thread pump: show/exit requests from a second instance, tray tip,
+            // deferred settings save and the periodic refresh. No cross-thread control access.
+            _pollTimer = new System.Windows.Forms.Timer { Interval = 500 };
+            _pollTimer.Tick += PollTimer_Tick;
+            _pollTimer.Start();
+        }
+
+        // ---------- Context menu ----------
+        private ContextMenuStrip BuildMenu()
+        {
+            var menu = new ContextMenuStrip();
 
             // Transparency slider: 0-100 scale (0 = opaque, 100 = most transparent)
-            var labelItem = new ToolStripMenuItem("Trasparenza finestra: 20%") { Enabled = false };
-            var slider = new TrackBar
+            var transparencyLabel = new ToolStripMenuItem("Trasparenza finestra: " + _transparency + "%") { Enabled = false };
+            var transparencySlider = new TrackBar
             {
                 Minimum = 0,
                 Maximum = 100,
-                Value = 20,
+                Value = _transparency,
                 TickStyle = TickStyle.None,
                 AutoSize = false,
                 Width = 190,
                 Height = 28
             };
-            slider.ValueChanged += (s, e) =>
+            transparencySlider.ValueChanged += (s, e) =>
             {
-                // Map 0-100 to alpha 255-50 (never fully invisible)
-                byte alpha = (byte)(255 - slider.Value * 205 / 100);
-                SetLayeredWindowAttributes(Handle, 0x00FF00FF, alpha, 0x1 | 0x2);
-                labelItem.Text = "Trasparenza finestra: " + slider.Value + "%";
+                _transparency = transparencySlider.Value;
+                transparencyLabel.Text = "Trasparenza finestra: " + _transparency + "%";
+                ApplyTransparency();
+                _settingsDirty = true; // written by the poll timer: one registry write, not one per pixel
             };
-            var sliderHost = new ToolStripControlHost(slider) { AutoSize = false, Width = 200, Height = 32 };
+            var transparencyHost = new ToolStripControlHost(transparencySlider) { AutoSize = false, Width = 200, Height = 32 };
+
+            // Automatic refresh slider: 5..60 minutes, steps of 5 minutes
+            var refreshLabel = new ToolStripMenuItem("Aggiornamento automatico: " + _refreshMinutes + " min") { Enabled = false };
+            var refreshSlider = new TrackBar
+            {
+                Minimum = 5,
+                Maximum = 60,
+                SmallChange = 5,
+                LargeChange = 5,
+                TickStyle = TickStyle.None,
+                AutoSize = false,
+                Width = 190,
+                Height = 28
+            };
+            refreshSlider.Value = _refreshMinutes;
+            refreshSlider.ValueChanged += (s, e) =>
+            {
+                // A mouse click on the groove can land on any value: snap it to the 5-minute grid.
+                int v = SnapStep(refreshSlider.Value, 5, 60, 5);
+                if (v != refreshSlider.Value) { refreshSlider.Value = v; return; } // re-enters and applies
+                _refreshMinutes = v;
+                refreshLabel.Text = "Aggiornamento automatico: " + v + " min";
+                Interlocked.Exchange(ref _nextFetchTicks, DateTime.Now.AddMinutes(v).Ticks);
+                _settingsDirty = true;
+            };
+            var refreshHost = new ToolStripControlHost(refreshSlider) { AutoSize = false, Width = 200, Height = 32 };
 
             // Toggleable item for auto-start with Windows
             var autoStartItem = new ToolStripMenuItem("Avvio automatico")
@@ -152,63 +308,48 @@ namespace WinWeather
             };
             topMostItem.Click += (s, e) => { TopMost = topMostItem.Checked; SaveTopMost(topMostItem.Checked); };
 
+            // Manual refresh: useful right after picking a place or after a network failure
+            var refreshNowItem = new ToolStripMenuItem("Aggiorna adesso");
+            refreshNowItem.Click += (s, e) => { _loading = _data == null; StartFetch(); };
+
             // Info item: shows the release number
             var infoItem = new ToolStripMenuItem("Info");
             infoItem.Click += (s, e) => MessageBox.Show(
-                "WinWeather\nRelease 1.1.0\nMeteo: Open-Meteo",
+                "WinWeather\nRelease " + Version + "\nMeteo: Open-Meteo",
                 "Info", MessageBoxButtons.OK, MessageBoxIcon.Information);
 
             var exitItem = new ToolStripMenuItem("Esci");
             exitItem.Font = new Font("Segoe UI", 9F, FontStyle.Bold);
-            exitItem.Click += (s, e) =>
-            {
-                if (_tray != null) _tray.Visible = false;
-                Application.Exit();
-            };
+            exitItem.Click += (s, e) => ExitApp();
 
-            _menu.Items.Add(labelItem);
-            _menu.Items.Add(sliderHost);
-            _menu.Items.Add(new ToolStripSeparator());
-            _menu.Items.Add(autoStartItem);
-            _menu.Items.Add(placeItem);
-            _menu.Items.Add(topMostItem);
-            _menu.Items.Add(infoItem);
-            _menu.Items.Add(new ToolStripSeparator());
-            _menu.Items.Add(exitItem);
+            menu.Items.Add(transparencyLabel);
+            menu.Items.Add(transparencyHost);
+            menu.Items.Add(refreshLabel);
+            menu.Items.Add(refreshHost);
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(autoStartItem);
+            menu.Items.Add(placeItem);
+            menu.Items.Add(topMostItem);
+            menu.Items.Add(refreshNowItem);
+            menu.Items.Add(infoItem);
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(exitItem);
 
-            MouseDown += Panel_MouseDown;
-            MouseMove += Panel_MouseMove;
-            MouseUp += Panel_MouseUp;
-            Paint += Form_Paint;
-
-            // Sun icon in the tray bar: click = shows/hides the window
-            _tray = new NotifyIcon
-            {
-                Icon = CreateSunIcon(),
-                Text = "WinWeather",
-                Visible = true
-            };
-            // Left click = shows/hides window; right click = menu
-            _tray.MouseClick += (s, e) =>
-            {
-                if (e.Button == MouseButtons.Left) ToggleWindow();
-                else if (e.Button == MouseButtons.Right)
-                {
-                    // Right click again with the menu open: closes it.
-                    // If the menu just closed (same click), do not reopen it.
-                    bool justClosed = (DateTime.Now - _menuClosedAt).TotalMilliseconds < 500;
-                    if (_menu.Visible) _menu.Close();
-                    else if (!justClosed) { _menu.Show(Cursor.Position); _menu.Focus(); SetForegroundWindow(_menu.Handle); }
-                }
-            };
-            _menu.Closed += (s, e) => _menuClosedAt = DateTime.Now;
+            menu.Closed += (s, e) => _menuClosedAt = DateTime.Now;
             // ESC closes the menu
-            _menu.KeyDown += (s, e) => { if (e.KeyCode == Keys.Escape) _menu.Close(); };
-
-            // At startup the app starts minimized to the tray: the window is not shown
-            FetchWeather();
+            menu.KeyDown += (s, e) => { if (e.KeyCode == Keys.Escape) menu.Close(); };
+            return menu;
         }
 
+        private static int SnapStep(int value, int min, int max, int step)
+        {
+            int v = (value / step) * step;
+            if (v < min) v = min;
+            if (v > max) v = max;
+            return v;
+        }
+
+        // ---------- Startup / visibility ----------
         // Prevents the initial window show (starts in the tray bar)
         protected override void SetVisibleCore(bool value)
         {
@@ -246,7 +387,62 @@ namespace WinWeather
             }
         }
 
-        // Sun icon drawn with GDI+ (style of the widget's weather icons)
+        private void ExitApp()
+        {
+            _pollTimer.Stop();
+            if (_tray != null) _tray.Visible = false;
+            Application.Exit();
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            _pollTimer.Stop();
+            if (_tray != null) { _tray.Visible = false; _tray.Dispose(); _tray = null; }
+            if (_menu != null) _menu.Dispose();
+            base.OnFormClosing(e);
+        }
+
+        // Runs on the UI thread: it can touch every control safely.
+        private void PollTimer_Tick(object sender, EventArgs e)
+        {
+            // A second instance asked to show the window
+            if (_showEvent.WaitOne(0, false)) ShowWindow();
+
+            // "WinWeather.exe --esci": graceful exit (also used by the deployment scripts)
+            if (_exitEvent.WaitOne(0, false)) { ExitApp(); return; }
+
+            // Tray tooltip prepared by the worker thread
+            string tip = Interlocked.Exchange(ref _trayTip, null);
+            if (tip != null && _tray != null) _tray.Text = tip;
+
+            // Deferred save of the sliders
+            if (_settingsDirty)
+            {
+                _settingsDirty = false;
+                SaveTransparency();
+                SaveRefreshMinutes();
+            }
+
+            // Periodic refresh (also while the window is hidden in the tray)
+            if (!_fetching && DateTime.Now.Ticks >= Interlocked.Read(ref _nextFetchTicks)) StartFetch();
+        }
+
+        // ---------- Tray bar interaction ----------
+        // Left click = shows/hides window; right click = menu
+        private void Tray_MouseClick(object sender, MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left) ToggleWindow();
+            else if (e.Button == MouseButtons.Right)
+            {
+                // Right click again with the menu open: closes it.
+                // If the menu just closed (same click), do not reopen it.
+                bool justClosed = (DateTime.Now - _menuClosedAt).TotalMilliseconds < 500;
+                if (_menu.Visible) _menu.Close();
+                else if (!justClosed) { _menu.Show(Cursor.Position); _menu.Focus(); SetForegroundWindow(_menu.Handle); }
+            }
+        }
+
+        // ---------- Sun icon drawn with GDI+ ----------
         private static Icon CreateSunIcon()
         {
             using (var bmp = new Bitmap(32, 32))
@@ -254,7 +450,15 @@ namespace WinWeather
             {
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 DrawSun(g, 16, 16, 7);
-                return Icon.FromHandle(bmp.GetHicon());
+                // GetHicon() returns an unmanaged handle that Icon.FromHandle does NOT own:
+                // clone the icon (the clone owns its own handle) and release the original.
+                IntPtr hicon = bmp.GetHicon();
+                try
+                {
+                    using (var tmp = Icon.FromHandle(hicon))
+                        return (Icon)tmp.Clone();
+                }
+                finally { DestroyIcon(hicon); }
             }
         }
 
@@ -263,7 +467,7 @@ namespace WinWeather
             get
             {
                 var cp = base.CreateParams;
-                cp.ExStyle |= 0x00080000; // WS_EX_LAYERED: required by UpdateLayeredWindow
+                cp.ExStyle |= 0x00080000; // WS_EX_LAYERED: required by the color key + alpha
                 return cp;
             }
         }
@@ -272,11 +476,25 @@ namespace WinWeather
         {
             base.OnHandleCreated(e);
             // Magenta color key (transparent rounded corners) + uniform alpha (glass effect)
-            SetLayeredWindowAttributes(Handle, 0x00FF00FF, 215, 0x1 | 0x2); // LWA_COLORKEY | LWA_ALPHA
+            SetLayeredWindowAttributes(Handle, ColorKey, AlphaFor(_transparency), LWA_COLORKEY | LWA_ALPHA);
+        }
+
+        // Maps 0-100 to alpha 255-50 (never fully invisible)
+        private static byte AlphaFor(int transparency) { return (byte)(255 - transparency * 205 / 100); }
+
+        private void ApplyTransparency()
+        {
+            // While the window has never been shown the handle does not exist:
+            // OnHandleCreated applies the value as soon as it is created.
+            if (!IsHandleCreated) return;
+            SetLayeredWindowAttributes(Handle, ColorKey, AlphaFor(_transparency), LWA_COLORKEY | LWA_ALPHA);
         }
 
         [DllImport("user32.dll")]
         private static extern bool SetLayeredWindowAttributes(IntPtr hwnd, int crKey, byte bAlpha, int dwFlags);
+
+        [DllImport("user32.dll")]
+        private static extern bool DestroyIcon(IntPtr hIcon);
 
         private void Form_Paint(object sender, PaintEventArgs e)
         {
@@ -284,17 +502,30 @@ namespace WinWeather
         }
 
         // ---------- Weather retrieval ----------
+        private sealed class FetchTarget { public string Name; public double Lat; public double Lon; }
 
-        private void FetchWeather()
+        private void StartFetch()
         {
-            ThreadPool.QueueUserWorkItem(_ =>
+            if (_fetching) return;
+            _fetching = true;
+            Interlocked.Exchange(ref _nextFetchTicks, DateTime.Now.AddMinutes(Math.Max(1, _refreshMinutes)).Ticks);
+
+            // The location is copied here: the worker thread never reads form fields.
+            ThreadPool.QueueUserWorkItem(FetchWorker,
+                new FetchTarget { Name = _placeName, Lat = _placeLat, Lon = _placeLon });
+        }
+
+        private void FetchWorker(object state)
+        {
+            FetchTarget target = (FetchTarget)state;
+            try
             {
                 double lat, lon;
                 string place;
-                if (_placeName != null)
+                if (target.Name != null)
                 {
                     // Manually selected location
-                    lat = _placeLat; lon = _placeLon; place = _placeName;
+                    lat = target.Lat; lon = target.Lon; place = target.Name;
                 }
                 else
                 {
@@ -304,68 +535,109 @@ namespace WinWeather
                     {
                         string geo = Download("https://ipapi.co/json/");
                         string city = MatchValue(geo, "city");
-                        string la = MatchValue(geo, "latitude");
-                        string lo = MatchValue(geo, "longitude");
-                        if (city != null && city.Length > 0) place = city;
-                        double tmp;
-                        if (la != null && double.TryParse(la, NumberStyles.Any, CultureInfo.InvariantCulture, out tmp)) lat = tmp;
-                        if (lo != null && double.TryParse(lo, NumberStyles.Any, CultureInfo.InvariantCulture, out tmp)) lon = tmp;
+                        // ipapi.co returns latitude/longitude as NUMBERS (no quotes):
+                        // MatchValue never matches, so the app always fell back to Rome.
+                        double geoLat, geoLon;
+                        string la = MatchNumber(geo, "latitude");
+                        string lo = MatchNumber(geo, "longitude");
+                        if (!string.IsNullOrEmpty(city)) place = city;
+                        if (la != null && double.TryParse(la, NumberStyles.Float, CultureInfo.InvariantCulture, out geoLat)) lat = geoLat;
+                        if (lo != null && double.TryParse(lo, NumberStyles.Float, CultureInfo.InvariantCulture, out geoLon)) lon = geoLon;
                     }
-                    catch { /* keep fallback */ }
+                    catch (Exception ex) { Log("IP geolocation: " + ex.Message); }
                 }
 
+                string url = string.Format(CultureInfo.InvariantCulture,
+                    "https://api.open-meteo.com/v1/forecast?latitude={0}&longitude={1}" +
+                    "&daily=weather_code,temperature_2m_max,temperature_2m_min" +
+                    "&forecast_days=7&timezone=auto", lat, lon);
+                string json = Download(url);
+
+                string[] rawDates = ExtractArray(json, "time");
+                int[] codes = ExtractInts(json, "weather_code");
+                double[] tmax = ExtractDoubles(json, "temperature_2m_max");
+                double[] tmin = ExtractDoubles(json, "temperature_2m_min");
+
+                // Every array keeps its placeholders, so they all have the same length:
+                // the drawing loop can never run past the end of one of them.
+                int n = Math.Min(7, Math.Min(Math.Min(rawDates.Length, codes.Length), Math.Min(tmax.Length, tmin.Length)));
+                if (n <= 0) throw new Exception("risposta del servizio meteo non riconosciuta");
+
+                var ci = new CultureInfo("it-IT");
+                var names = new string[n];
+                var dates = new string[n];
+                for (int i = 0; i < n; i++)
+                {
+                    DateTime day;
+                    if (DateTime.TryParseExact(rawDates[i], "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out day))
+                    {
+                        names[i] = i == 0 ? "Oggi" : ci.DateTimeFormat.GetAbbreviatedDayName(day.DayOfWeek);
+                        dates[i] = day.ToString("dd/MM", ci);
+                    }
+                    else { names[i] = rawDates[i]; dates[i] = ""; }
+                }
+
+                _data = new WeatherData(names, dates, Trim(codes, n), Trim(tmax, n), Trim(tmin, n), place);
+                _error = "";   // a successful fetch always clears a previous error
+                _loading = false;
+                Interlocked.Exchange(ref _trayTip, BuildTrayTip(place, codes[0], tmax[0], tmin[0]));
+            }
+            catch (Exception ex)
+            {
+                _error = "Meteo non disponibile: " + ex.Message;
+                _loading = false;
+                Log("Fetch: " + ex.Message);
+                // After a failure the retry comes sooner than the scheduled refresh
+                int retry = Math.Max(1, Math.Min(_refreshMinutes, 5));
+                Interlocked.Exchange(ref _nextFetchTicks, DateTime.Now.AddMinutes(retry).Ticks);
+            }
+            finally
+            {
+                _fetching = false;
+                // The handle may not exist (window hidden in the tray) or may be going away:
+                // an exception here would crash the process, because it runs on a pool thread.
                 try
                 {
-                    string url = string.Format(CultureInfo.InvariantCulture,
-                        "https://api.open-meteo.com/v1/forecast?latitude={0}&longitude={1}" +
-                        "&daily=weather_code,temperature_2m_max,temperature_2m_min" +
-                        "&forecast_days=7&timezone=auto", lat, lon);
-                    string json = Download(url);
+                    if (IsHandleCreated) BeginInvoke((MethodInvoker)delegate { Invalidate(); });
+                }
+                catch (Exception ex) { Log("Invalidate: " + ex.Message); }
+            }
+        }
 
-                    _dayNames = ExtractArray(json, "time");
-                    _codes = ExtractInts(json, "weather_code");
-                    _tmax = ExtractDoubles(json, "temperature_2m_max");
-                    _tmin = ExtractDoubles(json, "temperature_2m_min");
+        private static string BuildTrayTip(string place, int code, double tmax, double tmin)
+        {
+            var sb = new StringBuilder("WinWeather - ");
+            sb.Append(place).Append(": ").Append(Describe(code));
+            if (!double.IsNaN(tmax) && !double.IsNaN(tmin))
+                sb.Append(' ').Append(Deg(tmax)).Append('/').Append(Deg(tmin));
+            string tip = sb.ToString();
+            return tip.Length > 60 ? tip.Substring(0, 60) : tip;
+        }
 
-                    var ci = new CultureInfo("it-IT");
-                    var names = new string[_dayNames.Length];
-                    var dates = new string[_dayNames.Length];
-                    for (int i = 0; i < _dayNames.Length; i++)
-                    {
-                        DateTime d;
-                        if (DateTime.TryParse(_dayNames[i], out d))
-                        {
-                            names[i] = i == 0 ? "Oggi" : ci.DateTimeFormat.GetAbbreviatedDayName(d.DayOfWeek);
-                            dates[i] = d.ToString("dd/MM", ci);
-                        }
-                        else { names[i] = _dayNames[i]; dates[i] = ""; }
-                    }
-                    _dayNames = names;
-                    _dates = dates;
-                    _place = place;
-                    _loading = false;
+        // HTTP GET with a real timeout and one retry (WebClient has no timeout at all)
+        private static string Download(string url)
+        {
+            Exception last = null;
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                try
+                {
+                    var req = (HttpWebRequest)WebRequest.Create(url);
+                    req.UserAgent = "WinWeather/" + Version;
+                    req.Timeout = 8000;          // connect + response
+                    req.ReadWriteTimeout = 8000; // body transfer
+                    using (var resp = (HttpWebResponse)req.GetResponse())
+                    using (Stream st = resp.GetResponseStream())
+                    using (var sr = new StreamReader(st, Encoding.UTF8))
+                        return sr.ReadToEnd();
                 }
                 catch (Exception ex)
                 {
-                    _error = "Meteo non disponibile: " + ex.Message;
-                    _loading = false;
+                    last = ex;
+                    if (attempt == 0) Thread.Sleep(500);
                 }
-                finally
-                {
-                    // At startup the window is hidden: the handle may not exist yet
-                    if (IsHandleCreated)
-                        BeginInvoke((MethodInvoker)delegate { Invalidate(); });
-                }
-            });
-        }
-
-        private static string Download(string url)
-        {
-            using (var wc = new WebClient())
-            {
-                wc.Headers.Add("User-Agent", "WinWeather/1.1");
-                return wc.DownloadString(url);
             }
+            throw last;
         }
 
         private static string MatchValue(string json, string key)
@@ -374,12 +646,19 @@ namespace WinWeather
             return m.Success ? m.Groups[1].Value : null;
         }
 
+        // Extracts a numeric JSON value (with or without quotes)
+        private static string MatchNumber(string json, string key)
+        {
+            var m = Regex.Match(json, "\"" + key + "\"\\s*:\\s*\"?(-?[0-9.]+)\"?");
+            return m.Success ? m.Groups[1].Value : null;
+        }
+
         private static string[] ExtractArray(string json, string key)
         {
             var m = Regex.Match(json, "\"" + key + "\"\\s*:\\s*\\[([^\\]]*)\\]");
             if (!m.Success) return new string[0];
             var raw = m.Groups[1].Value.Split(',');
-            var list = new System.Collections.Generic.List<string>();
+            var list = new List<string>(raw.Length);
             foreach (var item in raw)
             {
                 var v = item.Trim().Trim('"');
@@ -388,14 +667,16 @@ namespace WinWeather
             return list.ToArray();
         }
 
+        // Unparseable values become a placeholder (never dropped): this keeps every array
+        // aligned with the "time" array, so the drawing loop cannot run out of bounds.
         private static int[] ExtractInts(string json, string key)
         {
             var parts = ExtractArray(json, key);
-            var list = new System.Collections.Generic.List<int>();
+            var list = new List<int>(parts.Length);
             foreach (var p in parts)
             {
                 int v;
-                if (int.TryParse(p, out v)) list.Add(v);
+                list.Add(int.TryParse(p, NumberStyles.Integer, CultureInfo.InvariantCulture, out v) ? v : -1);
             }
             return list.ToArray();
         }
@@ -403,17 +684,24 @@ namespace WinWeather
         private static double[] ExtractDoubles(string json, string key)
         {
             var parts = ExtractArray(json, key);
-            var list = new System.Collections.Generic.List<double>();
+            var list = new List<double>(parts.Length);
             foreach (var p in parts)
             {
                 double v;
-                if (double.TryParse(p, NumberStyles.Any, CultureInfo.InvariantCulture, out v)) list.Add(v);
+                list.Add(double.TryParse(p, NumberStyles.Float, CultureInfo.InvariantCulture, out v) ? v : double.NaN);
             }
             return list.ToArray();
         }
 
-        // ---------- Weather descriptions (WMO codes) ----------
+        private static T[] Trim<T>(T[] array, int count)
+        {
+            if (array.Length == count) return array;
+            var copy = new T[count];
+            Array.Copy(array, copy, count);
+            return copy;
+        }
 
+        // ---------- Weather descriptions (WMO codes) ----------
         private static string Describe(int code)
         {
             if (code == 0) return "Sereno";
@@ -433,110 +721,141 @@ namespace WinWeather
         }
 
         // ---------- Drawing ----------
-
         private void RenderWidget(Graphics g)
         {
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            // ClearType: at 6.5-9.5 pt grayscale anti-aliasing looked soft
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
 
             // Semi-transparent rounded background
             var rect = new Rectangle(0, 0, ClientSize.Width - 1, ClientSize.Height - 1);
-            using (var path = RoundedRect(rect, 18))
-            using (var bg = new SolidBrush(Color.FromArgb(255, 22, 26, 38)))
-            using (var border = new Pen(Color.FromArgb(110, 140, 180), 1.5f))
+            using (var path = RoundedRect(rect, S(18)))
             {
-                g.FillPath(bg, path);
-                g.DrawPath(border, path);
+                g.FillPath(BrushBg, path);
+                g.DrawPath(PenBorder, path);
             }
 
-            if (_loading)
+            // One consistent snapshot for the whole frame
+            WeatherData d = _data;
+            string err = _error;
+
+            if (_loading && d == null)
             {
-                DrawCentered(g, "Caricamento previsioni…", 50);
+                DrawCentered(g, "Caricamento previsioni…");
                 return;
             }
-            if (_error != null && _error.Length > 0)
+            if (d == null || d.Codes.Length == 0)
             {
-                DrawCentered(g, _error, 50);
-                return;
-            }
-            if (_codes == null || _codes.Length == 0)
-            {
-                DrawCentered(g, "Nessun dato disponibile", 50);
+                DrawCentered(g, err.Length > 0 ? err : "Nessun dato disponibile");
                 return;
             }
 
             // Header
-            using (var titleFont = new Font("Segoe UI Semibold", 9.5F))
-            using (var titleBrush = new SolidBrush(Color.White))
-            using (var subFont = new Font("Segoe UI", 7.5F))
-            using (var subBrush = new SolidBrush(Color.FromArgb(160, 175, 200)))
-            {
-                g.DrawString("WinWeather", titleFont, titleBrush, 16, 6);
-                string sub = _place + "  ·  " + DateTime.Now.ToString("dddd d MMMM", new CultureInfo("it-IT"));
-                var subSize = g.MeasureString(sub, subFont);
-                g.DrawString(sub, subFont, subBrush, ClientSize.Width - 16 - subSize.Width, 9);
-            }
+            DrawText(g, "WinWeather", FontTitle, BrushWhite, S(16), S(6));
+            string sub = d.Place + "  ·  " + DateTime.Now.ToString("dddd d MMMM", new CultureInfo("it-IT"));
+            DrawText(g, sub, FontSub, BrushSub, ClientSize.Width - S(16) - Measure(g, sub, FontSub).Width, S(9));
 
             // Day columns
-            int n = Math.Min(7, _codes.Length);
-            int colWidth = (ClientSize.Width - 24) / n;
-            int top = 28;
+            int n = Math.Min(7, d.Codes.Length);
+            int colWidth = (ClientSize.Width - S(24)) / n;
+            int top = S(28);
 
-            using (var dayFont = new Font("Segoe UI Semibold", 8.5F))
-            using (var dateFont = new Font("Segoe UI", 7F))
-            using (var tempFont = new Font("Segoe UI Semibold", 9F))
-            using (var dayBrush = new SolidBrush(Color.White))
-            using (var dateBrush = new SolidBrush(Color.FromArgb(150, 165, 190)))
-            using (var maxBrush = new SolidBrush(Color.FromArgb(255, 210, 90)))
-            using (var minBrush = new SolidBrush(Color.FromArgb(130, 180, 230)))
-            using (var sepPen = new Pen(Color.FromArgb(50, 70, 100), 1f))
+            for (int i = 0; i < n; i++)
             {
-                for (int i = 0; i < n; i++)
-                {
-                    int x = 12 + i * colWidth;
-                    var center = new PointF(x + colWidth / 2f, 0);
+                int x = S(12) + i * colWidth;
+                float center = x + colWidth / 2f;
 
-                    // Day name
-                    var daySize = g.MeasureString(_dayNames[i], dayFont);
-                    g.DrawString(_dayNames[i], dayFont, dayBrush, center.X - daySize.Width / 2, top);
-                    // Date
-                    var dateSize = g.MeasureString(_dates[i], dateFont);
-                    g.DrawString(_dates[i], dateFont, dateBrush, center.X - dateSize.Width / 2, top + 14);
+                // Day name
+                DrawText(g, d.DayNames[i], FontDay, BrushWhite, center - Measure(g, d.DayNames[i], FontDay).Width / 2, top);
+                // Date
+                DrawText(g, d.Dates[i], FontDate, BrushDate, center - Measure(g, d.Dates[i], FontDate).Width / 2, top + S(14));
 
-                    // Icon
-                    var iconRect = new RectangleF(x + colWidth / 2f - 16, top + 28, 32, 32);
-                    DrawIcon(g, _codes[i], iconRect);
+                // Icon
+                var iconRect = new RectangleF(center - S(16), top + S(28), S(32), S(32));
+                DrawIcon(g, d.Codes[i], iconRect);
 
-                    // Temperatures
-                    string tmax = Math.Round(_tmax[i]).ToString("0") + "°";
-                    string tmin = Math.Round(_tmin[i]).ToString("0") + "°";
-                    var tSize = g.MeasureString(tmax + " / " + tmin, tempFont);
-                    float tx = center.X - tSize.Width / 2;
-                    g.DrawString(tmax, tempFont, maxBrush, tx, top + 62);
-                    float wMax = g.MeasureString(tmax, tempFont).Width;
-                    g.DrawString(" / ", tempFont, dateBrush, tx + wMax, top + 62);
-                    float wSep = g.MeasureString(" / ", tempFont).Width;
-                    g.DrawString(tmin, tempFont, minBrush, tx + wMax + wSep, top + 62);
+                // Temperatures ("--" when the service returned no value for that day)
+                string tmax = TempText(d.Tmax[i]);
+                string tmin = TempText(d.Tmin[i]);
+                string sep = " / ";
+                float tx = center - Measure(g, tmax + sep + tmin, FontTemp).Width / 2;
+                float wMax = Measure(g, tmax, FontTemp).Width;
+                float wSep = Measure(g, sep, FontTemp).Width;
+                DrawText(g, tmax, FontTemp, BrushMax, tx, top + S(62));
+                DrawText(g, sep, FontTemp, BrushDate, tx + wMax, top + S(62));
+                DrawText(g, tmin, FontTemp, BrushMin, tx + wMax + wSep, top + S(62));
 
-                    // Vertical separator
-                    if (i > 0)
-                        g.DrawLine(sepPen, x - 1, top + 2, x - 1, top + 78);
-                }
+                // Vertical separator
+                if (i > 0)
+                    g.DrawLine(PenSeparator, x - 1, top + S(2), x - 1, top + S(78));
             }
 
-            // Context menu hint
-            using (var hintFont = new Font("Segoe UI", 6.5F))
-            using (var hintBrush = new SolidBrush(Color.FromArgb(110, 125, 150)))
-                g.DrawString("Trascina per spostare · Menu: tasto destro sull'icona tray", hintFont, hintBrush, 16, ClientSize.Height - 14);
+            // Bottom line: usage hint, or the last error when the data on screen is stale
+            string hint = "Trascina per spostare · Menu: tasto destro sul widget o sull'icona tray";
+            Brush hintBrush = BrushHint;
+            if (err.Length > 0) { hint = err; hintBrush = BrushWarn; }
+            DrawText(g, hint, FontHint, hintBrush, S(16), ClientSize.Height - S(16));
         }
 
-        private void DrawCentered(Graphics g, string text, float y)
+        private static string TempText(double value)
         {
-            using (var f = new Font("Segoe UI", 10F))
-            using (var b = new SolidBrush(Color.White))
+            return double.IsNaN(value) ? "--" : Deg(value);
+        }
+
+        // AwayFromZero: 2.5° must become 3°, not 2° (the default is banker's rounding)
+        private static string Deg(double value)
+        {
+            return ((int)Math.Round(value, MidpointRounding.AwayFromZero)).ToString(CultureInfo.InvariantCulture) + "°";
+        }
+
+        private static SizeF Measure(Graphics g, string text, Font font)
+        {
+            return g.MeasureString(text, font, new PointF(0, 0), Typo);
+        }
+
+        private static void DrawText(Graphics g, string text, Font font, Brush brush, float x, float y)
+        {
+            g.DrawString(text, font, brush, new PointF(x, y), Typo);
+        }
+
+        private void DrawCentered(Graphics g, string text)
+        {
+            DrawCenteredWrapped(g, text, FontCenter, BrushWhite, ClientSize.Width, ClientSize.Width - S(40), ClientSize.Height / 2f);
+        }
+
+        // Long error messages are wrapped (up to 2 lines) instead of running off the widget
+        private static void DrawCenteredWrapped(Graphics g, string text, Font font, Brush brush, int clientWidth, int maxWidth, float centerY)
+        {
+            var lines = new List<string>();
+            var current = new StringBuilder();
+            foreach (string word in text.Split(' '))
             {
-                var s = g.MeasureString(text, f);
-                g.DrawString(text, f, b, (ClientSize.Width - s.Width) / 2, y);
+                string test = current.Length == 0 ? word : current + " " + word;
+                if (current.Length > 0 && Measure(g, test, font).Width > maxWidth)
+                {
+                    lines.Add(current.ToString());
+                    current = new StringBuilder(word);
+                }
+                else current = new StringBuilder(test);
+            }
+            if (current.Length > 0) lines.Add(current.ToString());
+
+            if (lines.Count > 2)
+            {
+                string second = lines[1];
+                while (second.Length > 1 && Measure(g, second + "…", font).Width > maxWidth)
+                    second = second.Substring(0, second.Length - 1);
+                lines = lines.GetRange(0, 2);
+                lines[1] = second + "…";
+            }
+
+            float lineHeight = Measure(g, "Hg", font).Height;
+            float y = centerY - lineHeight * (lines.Count - 1) / 2f;
+            foreach (string line in lines)
+            {
+                DrawText(g, line, font, brush, (clientWidth - Measure(g, line, font).Width) / 2, y);
+                y += lineHeight;
             }
         }
 
@@ -553,7 +872,6 @@ namespace WinWeather
         }
 
         // ---------- Weather icons (drawn with GDI+) ----------
-
         private static void DrawIcon(Graphics g, int code, RectangleF r)
         {
             float cx = r.X + r.Width / 2f;
@@ -578,7 +896,7 @@ namespace WinWeather
             if (code == 45 || code == 48)
             {
                 DrawCloud(g, cx, cy - r.Height * 0.10f, r.Width * 0.62f, Color.FromArgb(170, 180, 195));
-                using (var pen = new Pen(Color.FromArgb(150, 160, 175), 2f))
+                using (var pen = new Pen(Color.FromArgb(150, 160, 175), 2f * DpiScale))
                 {
                     for (int i = 0; i < 3; i++)
                     {
@@ -594,28 +912,28 @@ namespace WinWeather
 
             if ((code >= 51 && code <= 67) || code == 80 || code == 81 || code == 82)
             {
-                using (var pen = new Pen(Color.FromArgb(90, 160, 240), 2.2f))
+                using (var pen = new Pen(Color.FromArgb(90, 160, 240), 2.2f * DpiScale))
                 {
                     int drops = (code == 82 || code == 65) ? 4 : 3;
                     for (int i = 0; i < drops; i++)
                     {
                         float x = cx - r.Width * 0.22f + i * (r.Width * 0.44f / Math.Max(1, drops - 1));
-                        g.DrawLine(pen, x, cy + r.Height * 0.14f, x - 3, cy + r.Height * 0.34f);
+                        g.DrawLine(pen, x, cy + r.Height * 0.14f, x - S(3), cy + r.Height * 0.34f);
                     }
                 }
             }
             else if ((code >= 71 && code <= 77) || code == 85 || code == 86)
             {
-                using (var pen = new Pen(Color.White, 1.8f))
+                using (var pen = new Pen(Color.White, 1.8f * DpiScale))
                 {
                     for (int i = 0; i < 3; i++)
                     {
                         float x = cx - r.Width * 0.20f + i * (r.Width * 0.20f);
                         float y = cy + r.Height * 0.24f;
-                        float s = 4f;
+                        float s = S(4);
                         g.DrawLine(pen, x - s, y - s, x + s, y + s);
                         g.DrawLine(pen, x - s, y + s, x + s, y - s);
-                        g.DrawLine(pen, x, y - s - 1, x, y + s + 1);
+                        g.DrawLine(pen, x, y - s - DpiScale, x, y + s + DpiScale);
                     }
                 }
             }
@@ -624,13 +942,13 @@ namespace WinWeather
                 // Lightning bolt
                 var pts = new PointF[]
                 {
-                    new PointF(cx + 2, cy + r.Height * 0.08f),
-                    new PointF(cx - 6, cy + r.Height * 0.26f),
-                    new PointF(cx + 1, cy + r.Height * 0.26f),
-                    new PointF(cx - 3, cy + r.Height * 0.44f),
-                    new PointF(cx + 8, cy + r.Height * 0.20f),
-                    new PointF(cx + 1, cy + r.Height * 0.20f),
-                    new PointF(cx + 7, cy + r.Height * 0.08f)
+                    new PointF(cx + S(2), cy + r.Height * 0.08f),
+                    new PointF(cx - S(6), cy + r.Height * 0.26f),
+                    new PointF(cx + S(1), cy + r.Height * 0.26f),
+                    new PointF(cx - S(3), cy + r.Height * 0.44f),
+                    new PointF(cx + S(8), cy + r.Height * 0.20f),
+                    new PointF(cx + S(1), cy + r.Height * 0.20f),
+                    new PointF(cx + S(7), cy + r.Height * 0.08f)
                 };
                 using (var b = new SolidBrush(Color.FromArgb(255, 210, 60)))
                     g.FillPolygon(b, pts);
@@ -640,16 +958,16 @@ namespace WinWeather
         private static void DrawSun(Graphics g, float cx, float cy, float radius)
         {
             using (var b = new SolidBrush(Color.FromArgb(255, 205, 70)))
-            using (var pen = new Pen(Color.FromArgb(255, 205, 70), 2.4f))
+            using (var pen = new Pen(Color.FromArgb(255, 205, 70), 2.4f * DpiScale))
             {
                 g.FillEllipse(b, cx - radius, cy - radius, radius * 2, radius * 2);
                 for (int i = 0; i < 8; i++)
                 {
                     double a = i * Math.PI / 4;
-                    float x1 = cx + (float)Math.Cos(a) * (radius + 3);
-                    float y1 = cy + (float)Math.Sin(a) * (radius + 3);
-                    float x2 = cx + (float)Math.Cos(a) * (radius + 8);
-                    float y2 = cy + (float)Math.Sin(a) * (radius + 8);
+                    float x1 = cx + (float)Math.Cos(a) * (radius + S(3));
+                    float y1 = cy + (float)Math.Sin(a) * (radius + S(3));
+                    float x2 = cx + (float)Math.Cos(a) * (radius + S(8));
+                    float y2 = cy + (float)Math.Sin(a) * (radius + S(8));
                     g.DrawLine(pen, x1, y1, x2, y2);
                 }
             }
@@ -668,13 +986,18 @@ namespace WinWeather
         }
 
         // ---------- Interaction ----------
-
         private void Panel_MouseDown(object sender, MouseEventArgs e)
         {
             if (e.Button == MouseButtons.Left)
             {
                 _dragging = true;
                 _dragStart = e.Location;
+            }
+            else if (e.Button == MouseButtons.Right)
+            {
+                // The same menu as the tray icon, also on the widget itself
+                if (_menu.Visible) _menu.Close();
+                else { _menu.Show(Cursor.Position); _menu.Focus(); SetForegroundWindow(_menu.Handle); }
             }
         }
 
@@ -696,7 +1019,6 @@ namespace WinWeather
         }
 
         // ---------- Location picker (Open-Meteo geocoding) ----------
-
         // Opens the location dialog; on confirmation saves the choice and refreshes the forecast
         private void ShowLocationDialog()
         {
@@ -718,8 +1040,8 @@ namespace WinWeather
                 }
                 _loading = true;
                 _error = "";
-                if (IsHandleCreated) Invalidate();
-                FetchWeather();
+                Invalidate();
+                StartFetch();
             }
         }
 
@@ -727,7 +1049,7 @@ namespace WinWeather
         // Note: latitude/longitude are numbers (unquoted), name/country are strings.
         private static string[][] ParseGeocoding(string json)
         {
-            var list = new System.Collections.Generic.List<string[]>();
+            var list = new List<string[]>();
             foreach (Match m in Regex.Matches(json, "\\{[^{}]*\\}"))
             {
                 string name = MatchValue(m.Value, "name");
@@ -740,23 +1062,16 @@ namespace WinWeather
             return list.ToArray();
         }
 
-        // Extracts a numeric JSON value (with or without quotes)
-        private static string MatchNumber(string json, string key)
-        {
-            var m = Regex.Match(json, "\"" + key + "\"\\s*:\\s*\"?(-?[0-9.]+)\"?");
-            return m.Success ? m.Groups[1].Value : null;
-        }
-
         // Small dialog: search a place via the Open-Meteo geocoding API
         private class LocationForm : Form
         {
             public struct Place { public string Name; public double Lat; public double Lon; }
-            public Place? SelectedPlace; // null + UseAuto = back to IP location
-            public bool UseAuto;
+            public Place? SelectedPlace { get; set; } // null = back to the automatic (IP) location
 
             private readonly TextBox _search;
             private readonly ListBox _list;
             private string[][] _results; // name, lat, lon, country
+            private int _searchSeq;      // only the last search may update the list
 
             public LocationForm()
             {
@@ -765,19 +1080,19 @@ namespace WinWeather
                 MaximizeBox = false;
                 MinimizeBox = false;
                 StartPosition = FormStartPosition.CenterParent;
-                ClientSize = new Size(360, 290);
+                ClientSize = new Size(S(360), S(290));
                 ShowInTaskbar = false;
 
-                var label = new Label { Text = "Cerca una località:", Location = new Point(12, 12), AutoSize = true };
-                _search = new TextBox { Location = new Point(12, 32), Width = 262 };
-                var searchBtn = new Button { Text = "Cerca", Location = new Point(280, 30), Size = new Size(68, 26) };
-                _list = new ListBox { Location = new Point(12, 64), Size = new Size(336, 160) };
-                var autoBtn = new Button { Text = "Località automatica (IP)", Location = new Point(12, 234), Size = new Size(200, 28) };
-                var cancelBtn = new Button { Text = "Annulla", DialogResult = DialogResult.Cancel, Location = new Point(278, 234), Size = new Size(70, 28) };
+                var label = new Label { Text = "Cerca una località:", Location = new Point(S(12), S(12)), AutoSize = true };
+                _search = new TextBox { Location = new Point(S(12), S(32)), Width = S(262) };
+                var searchBtn = new Button { Text = "Cerca", Location = new Point(S(280), S(30)), Size = new Size(S(68), S(26)) };
+                _list = new ListBox { Location = new Point(S(12), S(64)), Size = new Size(S(336), S(160)) };
+                var autoBtn = new Button { Text = "Località automatica (IP)", Location = new Point(S(12), S(234)), Size = new Size(S(200), S(28)) };
+                var cancelBtn = new Button { Text = "Annulla", DialogResult = DialogResult.Cancel, Location = new Point(S(278), S(234)), Size = new Size(S(70), S(28)) };
 
                 searchBtn.Click += (s, e) => Search();
                 _search.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter) Search(); };
-                autoBtn.Click += (s, e) => { UseAuto = true; DialogResult = DialogResult.OK; Close(); };
+                autoBtn.Click += (s, e) => { SelectedPlace = null; DialogResult = DialogResult.OK; Close(); };
                 _list.DoubleClick += (s, e) => ConfirmSelection();
 
                 Controls.Add(label);
@@ -794,9 +1109,12 @@ namespace WinWeather
             {
                 string query = _search.Text.Trim();
                 if (query.Length == 0) return;
+
+                int seq = ++_searchSeq; // a slower, older response must be ignored
                 _results = null;
                 _list.Items.Clear();
                 _list.Items.Add("Ricerca in corso…");
+
                 ThreadPool.QueueUserWorkItem(_ =>
                 {
                     string[][] results = null;
@@ -806,11 +1124,14 @@ namespace WinWeather
                             Uri.EscapeDataString(query) + "&count=10&language=it&format=json";
                         results = ParseGeocoding(Download(url));
                     }
-                    catch { }
+                    catch (Exception ex) { Log("Geocoding: " + ex.Message); }
+
+                    if (seq != _searchSeq) return; // a newer search has been started
                     try
                     {
                         BeginInvoke((MethodInvoker)delegate
                         {
+                            if (seq != _searchSeq) return;
                             _list.Items.Clear();
                             if (results == null || results.Length == 0)
                             {
@@ -824,7 +1145,7 @@ namespace WinWeather
                             }
                         });
                     }
-                    catch { }
+                    catch (Exception ex) { Log("Geocoding callback: " + ex.Message); } // the dialog may be closed
                 });
             }
 
@@ -832,43 +1153,50 @@ namespace WinWeather
             {
                 int i = _list.SelectedIndex;
                 if (_results == null || i < 0 || i >= _results.Length) return;
-                SelectedPlace = new Place
-                {
-                    Name = _results[i][0],
-                    Lat = double.Parse(_results[i][1], CultureInfo.InvariantCulture),
-                    Lon = double.Parse(_results[i][2], CultureInfo.InvariantCulture)
-                };
+                double lat, lon;
+                if (!double.TryParse(_results[i][1], NumberStyles.Float, CultureInfo.InvariantCulture, out lat)) return;
+                if (!double.TryParse(_results[i][2], NumberStyles.Float, CultureInfo.InvariantCulture, out lon)) return;
+                SelectedPlace = new Place { Name = _results[i][0], Lat = lat, Lon = lon };
                 DialogResult = DialogResult.OK;
                 Close();
             }
         }
 
         // ---------- Window position and auto-start ----------
-
-        private static readonly string SettingsPath = "Software\\WinWeather";
-        private const string RunPath = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-        private const string AppName = "WinWeather";
-
         private Point LoadPosition()
         {
             try
             {
                 using (var k = Registry.CurrentUser.OpenSubKey(SettingsPath))
                 {
-                    if (k != null && k.GetValue("X") != null && k.GetValue("Y") != null)
+                    if (k == null) return ComputeTrayAnchorPosition();
+                    object ox = k.GetValue("X");
+                    object oy = k.GetValue("Y");
+                    if (ox == null || oy == null) return ComputeTrayAnchorPosition();
+
+                    int x = Convert.ToInt32(ox, CultureInfo.InvariantCulture);
+                    int y = Convert.ToInt32(oy, CultureInfo.InvariantCulture);
+                    _hasSavedPos = true;
+
+                    // The saved point must still be on a connected screen: with a different
+                    // monitor setup (or after a resolution/DPI change) the widget is
+                    // repositioned instead of being pulled back to the primary screen.
+                    bool onScreen = false;
+                    foreach (Screen s in Screen.AllScreens)
+                        if (s.Bounds.Contains(new Point(x, y))) { onScreen = true; break; }
+                    if (!onScreen)
                     {
-                        _hasSavedPos = true;
-                        var wa = Screen.PrimaryScreen.WorkingArea;
-                        int x = (int)(int)k.GetValue("X");
-                        int y = (int)(int)k.GetValue("Y");
-                        // if the resolution changed, keep the window fully visible
-                        x = Math.Max(wa.Left, Math.Min(x, wa.Right - ClientSize.Width));
-                        y = Math.Max(wa.Top, Math.Min(y, wa.Bottom - ClientSize.Height));
-                        return new Point(x, y);
+                        Log("Posizione salvata fuori dagli schermi collegati: ricalcolo");
+                        return ComputeTrayAnchorPosition();
                     }
+
+                    var wa = Screen.FromPoint(new Point(x, y)).WorkingArea;
+                    x = Math.Max(wa.Left, Math.Min(x, wa.Right - ClientSize.Width));
+                    y = Math.Max(wa.Top, Math.Min(y, wa.Bottom - ClientSize.Height));
+                    return new Point(x, y);
                 }
             }
-            catch { /* use the default */ }
+            catch (Exception ex) { Log("LoadPosition: " + ex.Message); }
             return ComputeTrayAnchorPosition();
         }
 
@@ -883,53 +1211,67 @@ namespace WinWeather
                     k.SetValue("Y", Location.Y, RegistryValueKind.DWord);
                 }
             }
-            catch { /* not critical */ }
+            catch (Exception ex) { Log("SavePosition: " + ex.Message); }
         }
 
-        // Position above the sun icon in the tray bar (notification area),
-        // with clamping: the window always stays fully visible,
-        // even at low resolutions or with the icon close to the right edge.
+        // Position in the corner near the notification area, on the screen that owns the
+        // taskbar, with clamping: the window always stays fully visible.
         private Point ComputeTrayAnchorPosition()
         {
-            var wa = Screen.PrimaryScreen.WorkingArea;
-            int right = wa.Right;
-            int top = wa.Bottom; // top edge of the taskbar
+            Screen screen = Screen.PrimaryScreen;
+            int edge = ABE_BOTTOM;
             try
             {
-                IntPtr tray = FindWindow("Shell_TrayWnd", null);
-                IntPtr notify = tray != IntPtr.Zero
-                    ? FindWindowEx(tray, IntPtr.Zero, "TrayNotifyWnd", null) : IntPtr.Zero;
-                IntPtr toolbar = notify != IntPtr.Zero
-                    ? FindWindowEx(notify, IntPtr.Zero, "ToolbarWindow32", null) : IntPtr.Zero;
-                RECT tr;
-                if (toolbar != IntPtr.Zero && GetWindowRect(toolbar, out tr)
-                    && tr.Right > tr.Left && tr.Bottom > tr.Top)
+                // SHAppBarMessage gives the real taskbar rectangle and edge
+                // (FindWindow("Shell_TrayWnd") + GetWindowRect only covers the primary bar).
+                var abd = new APPBARDATA { cbSize = Marshal.SizeOf(typeof(APPBARDATA)) };
+                abd.hWnd = FindWindow("Shell_TrayWnd", null);
+                if (abd.hWnd != IntPtr.Zero && SHAppBarMessage(ABM_GETTASKBARPOS, ref abd) != IntPtr.Zero)
                 {
-                    right = tr.Right;
-                    top = tr.Top;
+                    edge = abd.state;
+                    var center = new Point((abd.left + abd.right) / 2, (abd.top + abd.bottom) / 2);
+                    foreach (Screen s in Screen.AllScreens)
+                        if (s.Bounds.Contains(center)) { screen = s; break; }
                 }
             }
-            catch { /* fallback: bottom-right corner */ }
+            catch (Exception ex) { Log("TrayAnchor: " + ex.Message); }
 
-            int x = right - ClientSize.Width;
-            int y = top - ClientSize.Height - 8;
-            if (x < wa.Left) x = wa.Left;
-            if (x > wa.Right - ClientSize.Width) x = wa.Right - ClientSize.Width;
-            if (y < wa.Top) y = wa.Top;
+            var wa = screen.WorkingArea;
+            int w = ClientSize.Width;
+            int h = ClientSize.Height;
+            int x, y;
+            switch (edge)
+            {
+                case ABE_LEFT: x = wa.Left + S(8); y = wa.Top + S(8); break;
+                case ABE_TOP: x = wa.Right - w - S(8); y = wa.Top + S(8); break;
+                case ABE_RIGHT: x = wa.Right - w - S(8); y = wa.Top + S(8); break;
+                default: x = wa.Right - w - S(8); y = wa.Bottom - h - S(8); break; // taskbar at the bottom
+            }
+            x = Math.Max(wa.Left, Math.Min(x, wa.Right - w));
+            y = Math.Max(wa.Top, Math.Min(y, wa.Bottom - h));
             return new Point(x, y);
         }
 
+        private const int ABM_GETTASKBARPOS = 0x00000004;
+        private const int ABE_LEFT = 0, ABE_TOP = 1, ABE_RIGHT = 2, ABE_BOTTOM = 3;
+
+        // Layout must match the native APPBARDATA exactly (cbSize is validated)
         [StructLayout(LayoutKind.Sequential)]
-        private struct RECT { public int Left, Top, Right, Bottom; }
+        private struct APPBARDATA
+        {
+            public int cbSize;
+            public IntPtr hWnd;
+            public int uMsg;
+            public int left, top, right, bottom;
+            public int state;   // uEdge for ABM_GETTASKBARPOS
+            public IntPtr lParam;
+        }
 
         [DllImport("user32.dll")]
         private static extern IntPtr FindWindow(string cls, string title);
 
-        [DllImport("user32.dll")]
-        private static extern IntPtr FindWindowEx(IntPtr parent, IntPtr prev, string cls, string title);
-
-        [DllImport("user32.dll")]
-        private static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
+        [DllImport("shell32.dll")]
+        private static extern IntPtr SHAppBarMessage(int dwMessage, ref APPBARDATA pData);
 
         [DllImport("user32.dll")]
         private static extern bool SetForegroundWindow(IntPtr hwnd);
@@ -939,7 +1281,14 @@ namespace WinWeather
             try
             {
                 using (var k = Registry.CurrentUser.OpenSubKey(RunPath))
-                    return k != null && k.GetValue(AppName) != null;
+                {
+                    if (k == null) return false;
+                    string value = k.GetValue(AppName) as string;
+                    if (string.IsNullOrEmpty(value)) return false;
+                    // The entry must point to THIS executable: after a move the old path
+                    // would leave a checked box and a broken auto-start.
+                    return string.Equals(value.Trim('"'), Application.ExecutablePath, StringComparison.OrdinalIgnoreCase);
+                }
             }
             catch { return false; }
         }
@@ -955,11 +1304,10 @@ namespace WinWeather
                     else k.DeleteValue(AppName, false);
                 }
             }
-            catch { /* not critical */ }
+            catch (Exception ex) { Log("SetAutoStart: " + ex.Message); }
         }
 
-        // ---------- Saved location and always-on-top preference ----------
-
+        // ---------- Saved preferences ----------
         // Restore the manually selected location (if any)
         private void LoadSavedLocation()
         {
@@ -971,8 +1319,8 @@ namespace WinWeather
                     string pn = k.GetValue("PlaceName") as string;
                     double la, lo;
                     if (pn != null && pn.Length > 0
-                        && double.TryParse(k.GetValue("PlaceLat") as string, NumberStyles.Any, CultureInfo.InvariantCulture, out la)
-                        && double.TryParse(k.GetValue("PlaceLon") as string, NumberStyles.Any, CultureInfo.InvariantCulture, out lo))
+                        && double.TryParse(k.GetValue("PlaceLat") as string, NumberStyles.Float, CultureInfo.InvariantCulture, out la)
+                        && double.TryParse(k.GetValue("PlaceLon") as string, NumberStyles.Float, CultureInfo.InvariantCulture, out lo))
                     {
                         _placeName = pn;
                         _placeLat = la;
@@ -980,7 +1328,7 @@ namespace WinWeather
                     }
                 }
             }
-            catch { /* use automatic location */ }
+            catch (Exception ex) { Log("LoadSavedLocation: " + ex.Message); }
         }
 
         private static void SaveLocation(string name, double lat, double lon)
@@ -994,7 +1342,7 @@ namespace WinWeather
                     k.SetValue("PlaceLon", lon.ToString(CultureInfo.InvariantCulture), RegistryValueKind.String);
                 }
             }
-            catch { /* not critical */ }
+            catch (Exception ex) { Log("SaveLocation: " + ex.Message); }
         }
 
         private static void ClearLocation()
@@ -1009,7 +1357,7 @@ namespace WinWeather
                     k.DeleteValue("PlaceLon", false);
                 }
             }
-            catch { /* not critical */ }
+            catch (Exception ex) { Log("ClearLocation: " + ex.Message); }
         }
 
         private static bool LoadTopMost()
@@ -1029,8 +1377,79 @@ namespace WinWeather
                 using (var k = Registry.CurrentUser.CreateSubKey(SettingsPath))
                     k.SetValue("TopMost", on ? "1" : "0", RegistryValueKind.String);
             }
-            catch { /* not critical */ }
+            catch (Exception ex) { Log("SaveTopMost: " + ex.Message); }
         }
 
+        // Transparency: 0 = opaque, 100 = most transparent (same scale as the slider)
+        private static int LoadTransparency()
+        {
+            try
+            {
+                using (var k = Registry.CurrentUser.OpenSubKey(SettingsPath))
+                {
+                    if (k == null) return 20;
+                    object v = k.GetValue("Transparency");
+                    if (v == null) return 20;
+                    int t = Convert.ToInt32(v, CultureInfo.InvariantCulture);
+                    return Math.Max(0, Math.Min(100, t));
+                }
+            }
+            catch { return 20; }
+        }
+
+        private void SaveTransparency()
+        {
+            try
+            {
+                using (var k = Registry.CurrentUser.CreateSubKey(SettingsPath))
+                    k.SetValue("Transparency", _transparency, RegistryValueKind.DWord);
+            }
+            catch (Exception ex) { Log("SaveTransparency: " + ex.Message); }
+        }
+
+        // Automatic refresh interval: 5..60 minutes, steps of 5
+        private static int LoadRefreshMinutes()
+        {
+            try
+            {
+                using (var k = Registry.CurrentUser.OpenSubKey(SettingsPath))
+                {
+                    if (k == null) return 30;
+                    object v = k.GetValue("RefreshMinutes");
+                    if (v == null) return 30;
+                    return SnapStep(Convert.ToInt32(v, CultureInfo.InvariantCulture), 5, 60, 5);
+                }
+            }
+            catch { return 30; }
+        }
+
+        private void SaveRefreshMinutes()
+        {
+            try
+            {
+                using (var k = Registry.CurrentUser.CreateSubKey(SettingsPath))
+                    k.SetValue("RefreshMinutes", _refreshMinutes, RegistryValueKind.DWord);
+            }
+            catch (Exception ex) { Log("SaveRefreshMinutes: " + ex.Message); }
+        }
+
+        // ---------- Log ----------
+        // Every catch writes here: a widget that fails silently is impossible to debug.
+        public static void Log(string message)
+        {
+            try
+            {
+                lock (LogGate)
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(LogPath));
+                    var fi = new FileInfo(LogPath);
+                    if (fi.Exists && fi.Length > 256 * 1024) fi.Delete(); // keep the file small
+                    File.AppendAllText(LogPath,
+                        DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture) + "  " + message + Environment.NewLine,
+                        Encoding.UTF8);
+                }
+            }
+            catch { } // logging must never throw
+        }
     }
 }
