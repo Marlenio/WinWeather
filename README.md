@@ -3,7 +3,7 @@
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 ![AI Assisted](https://img.shields.io/badge/Development-AI_Assisted-purple)
 
-**Release 1.1.1**
+**Release 1.1.2**
 
 Desktop widget for Windows that shows a 7-day graphical weather forecast (today + 6) in a transparent window with rounded corners, desk-widget style. Italian localization.
 
@@ -23,12 +23,12 @@ Desktop widget for Windows that shows a 7-day graphical weather forecast (today 
   - *Choose location…*: search and select a specific place via the Open-Meteo geocoding API; the choice is saved in the registry, with an option to go back to the automatic (IP) location.
   - *Always on top*: keeps the window above all other windows (preference saved in the registry).
   - *Refresh now*: downloads the forecast immediately (useful after choosing a place or after a network failure).
-  - *Info*: shows the release number (1.1.1).
+  - *Info*: shows the release number (1.1.2).
   - *Exit*: closes the application and removes the icon from the tray bar.
 - **Tray icon tooltip**: shows the current conditions of today (place, weather, max/min temperature).
 - **Network failures**: after an error the last forecast stays on screen with a warning line, and the retry comes after 5 minutes instead of waiting for the scheduled refresh.
 - **Log file**: unexpected errors and network problems are written to `%LOCALAPPDATA%\WinWeather\log.txt` (kept under 256 KB), so a silent failure can be diagnosed.
-- **Visual effects**: layered window (`WS_EX_LAYERED`) with magenta color key for the transparent rounded corners and uniform alpha for the "glass" effect.
+- **Visual effects**: layered window (`WS_EX_LAYERED`) with a near-black color key for the transparent rounded corners and uniform alpha for the "glass" effect. The outline of the rounded rectangle is painted with the same colour as the window, so the widget has no coloured frame around it.
 - **Icon**: the same sun icon is used in the tray bar and in the compiled executable.
 
 ## Weather data
@@ -66,9 +66,17 @@ The source targets the language level of that compiler (C# 5): no NuGet packages
 | `WinWeather.exe` | Compiled executable with embedded sun icon |
 | `WinWeather.ico` | Sun icon used for the executable and the tray bar |
 | `README.md` | This document |
-| `Old\` | Zip archives of the previous releases (1.0.0, 1.1.0) |
+| `Old\` | Zip archives of the previous releases (1.0.0, 1.1.0, 1.1.1) |
 
 ## Changelog
+
+### 1.1.2 (vs 1.1.1)
+
+**Fixes**
+
+- **The widget is no longer outlined in a different colour**: the rounded rectangle was stroked with a light blue pen, and on top of that the anti-aliased edge was blended with the magenta color key — those seam pixels are not exactly the key colour, so they stayed visible and the window looked outlined in pink/purple. The outline is now painted with exactly the window colour (`ColorBg` is the single source of truth for the fill and for the pen), and the color key changed from magenta to near-black `RGB(1,1,1)`: the anti-aliased seam now blends with the dark background instead of magenta, so the border has the same colour as the window.
+- **New color key verified safe**: nothing drawn inside the widget (background, separators, ClearType text, weather icons) can ever produce `RGB(1,1,1)`, so no content pixel becomes transparent by accident; the transparent rounded corners and the transparency slider behave exactly as before.
+- Info dialog, `User-Agent` and documentation updated to release 1.1.2.
 
 ### 1.1.1 (vs 1.1.0)
 

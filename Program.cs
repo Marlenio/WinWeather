@@ -81,7 +81,7 @@ namespace WinWeather
 
     public class MainForm : Form
     {
-        public const string Version = "1.1.1";
+        public const string Version = "1.1.2";
 
         // ---------- Registry / log ----------
         private static readonly string SettingsPath = "Software\\WinWeather";
@@ -121,8 +121,13 @@ namespace WinWeather
         private static readonly Font FontHint = new Font("Segoe UI", 6.5f * DpiScale);
         private static readonly Font FontCenter = new Font("Segoe UI", 10f * DpiScale);
 
-        private static readonly Brush BrushBg = new SolidBrush(Color.FromArgb(255, 22, 26, 38));
-        private static readonly Pen PenBorder = new Pen(Color.FromArgb(110, 140, 180), 1.5f * DpiScale);
+        // Single source of truth for the window colour: the fill and its outline use the
+        // exact same colour, so the widget has no coloured frame around it (1.1.2).
+        private static readonly Color ColorBg = Color.FromArgb(255, 22, 26, 38);
+        private static readonly Brush BrushBg = new SolidBrush(ColorBg);
+        // The outline is kept (it covers the anti-aliased seam of the rounded rect) but it
+        // is painted with the window colour, so it is invisible against the background.
+        private static readonly Pen PenBorder = new Pen(ColorBg, 1.5f * DpiScale);
         private static readonly Brush BrushWhite = new SolidBrush(Color.White);
         private static readonly Brush BrushSub = new SolidBrush(Color.FromArgb(160, 175, 200));
         private static readonly Brush BrushDate = new SolidBrush(Color.FromArgb(150, 165, 190));
@@ -135,7 +140,14 @@ namespace WinWeather
         private static readonly StringFormat Typo = new StringFormat(StringFormat.GenericTypographic);
 
         // ---------- Layered window ----------
-        private const int ColorKey = 0x00FF00FF;   // magenta: becomes transparent
+        // Color key = near-black. With magenta the anti-aliased edge of the rounded
+        // rectangle was blended with magenta, and since those pixels are not exactly the
+        // key colour they stayed visible: the widget looked outlined in pink/purple.
+        // A near-black key blends with the dark background instead, so the outline has the
+        // same colour as the window (1.1.2). Nothing in the widget ever draws RGB(1,1,1),
+        // so no pixel of the content can become transparent by accident.
+        private const int ColorKey = 0x00010101;   // COLORREF 0x00BBGGRR
+        private static readonly Color ColorKeyRgb = Color.FromArgb(1, 1, 1);
         private const int LWA_COLORKEY = 0x1;
         private const int LWA_ALPHA = 0x2;
 
@@ -206,7 +218,7 @@ namespace WinWeather
             StartPosition = FormStartPosition.Manual;
             ClientSize = new Size(S(DesignWidth), S(DesignHeight));
             Location = LoadPosition(); // saved position, otherwise above the tray icon
-            BackColor = Color.Magenta; // key color: becomes transparent
+            BackColor = ColorKeyRgb; // key colour: the area outside the rounded rect becomes transparent
             ShowInTaskbar = true;
             MaximizeBox = false;
             MinimizeBox = false;
