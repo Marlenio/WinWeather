@@ -8,7 +8,6 @@
 // https://www.apache.org/licenses/LICENSE-2.0
 
 using System;
-using System.Collections;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -17,8 +16,8 @@ using System.IO;
 using System.Net;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
-using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
@@ -52,9 +51,9 @@ namespace WinWeather
                     }
                     if (esci) return; // no instance running: nothing to close
 
-                    // Must run before any window is created. Prefer per-monitor DPI awareness
-                    // on Windows 10/11 and fall back to system DPI awareness on older systems.
-                    InitializeDpiAwareness();
+                    // Must run before any window is created: crisp text on 125%/150% displays.
+                    // System DPI aware: the widget scales its own layout (see MainForm.S()).
+                    try { SetProcessDPIAware(); } catch { }
 
                     // TLS 1.2, plus TLS 1.3 when the runtime supports it.
                     // SecurityProtocolType.SystemDefault must NOT be used: the setter accepts it,
@@ -76,35 +75,13 @@ namespace WinWeather
             }
         }
 
-        private const int ProcessPerMonitorDpiAware = 2;
-
-        private static void InitializeDpiAwareness()
-        {
-            try
-            {
-                if (SetProcessDpiAwareness(ProcessPerMonitorDpiAware) == 0) return;
-            }
-            catch (DllNotFoundException) { }
-            catch (EntryPointNotFoundException) { }
-
-            try
-            {
-                if (!SetProcessDPIAware())
-                    MainForm.Log("DPI: SetProcessDPIAware failed (Win32 error " + Marshal.GetLastWin32Error() + ").");
-            }
-            catch (Exception ex) { MainForm.Log("DPI: " + ex.Message); }
-        }
-
-        [DllImport("shcore.dll")]
-        private static extern int SetProcessDpiAwareness(int value);
-
-        [DllImport("user32.dll", SetLastError = true)]
+        [DllImport("user32.dll")]
         private static extern bool SetProcessDPIAware();
     }
 
     public class MainForm : Form
     {
-        public const string Version = "1.2.0";
+        public const string Version = "1.1.2";
 
         // ---------- Registry / log ----------
         private static readonly string SettingsPath = "Software\\WinWeather";
@@ -117,7 +94,7 @@ namespace WinWeather
         // ---------- Geometry: design values at 96 dpi, then scaled ----------
         private const int DesignWidth = 660;
         private const int DesignHeight = 120;
-        private static float DpiScale = GetSystemScale();
+        private static readonly float DpiScale = GetSystemScale();
 
         private static int S(float designValue) { return (int)Math.Round(designValue * DpiScale); }
 
@@ -136,13 +113,13 @@ namespace WinWeather
         }
 
         // ---------- Cached GDI+ resources (created once, not per Paint) ----------
-        private static Font FontTitle = new Font("Segoe UI Semibold", 9.5f * DpiScale);
-        private static Font FontSub = new Font("Segoe UI", 7.5f * DpiScale);
-        private static Font FontDay = new Font("Segoe UI Semibold", 8.5f * DpiScale);
-        private static Font FontDate = new Font("Segoe UI", 7f * DpiScale);
-        private static Font FontTemp = new Font("Segoe UI Semibold", 9f * DpiScale);
-        private static Font FontHint = new Font("Segoe UI", 6.5f * DpiScale);
-        private static Font FontCenter = new Font("Segoe UI", 10f * DpiScale);
+        private static readonly Font FontTitle = new Font("Segoe UI Semibold", 9.5f * DpiScale);
+        private static readonly Font FontSub = new Font("Segoe UI", 7.5f * DpiScale);
+        private static readonly Font FontDay = new Font("Segoe UI Semibold", 8.5f * DpiScale);
+        private static readonly Font FontDate = new Font("Segoe UI", 7f * DpiScale);
+        private static readonly Font FontTemp = new Font("Segoe UI Semibold", 9f * DpiScale);
+        private static readonly Font FontHint = new Font("Segoe UI", 6.5f * DpiScale);
+        private static readonly Font FontCenter = new Font("Segoe UI", 10f * DpiScale);
 
         // Single source of truth for the window colour: the fill and its outline use the
         // exact same colour, so the widget has no coloured frame around it (1.1.2).
@@ -150,7 +127,7 @@ namespace WinWeather
         private static readonly Brush BrushBg = new SolidBrush(ColorBg);
         // The outline is kept (it covers the anti-aliased seam of the rounded rect) but it
         // is painted with the window colour, so it is invisible against the background.
-        private static Pen PenBorder = new Pen(ColorBg, 1.5f * DpiScale);
+        private static readonly Pen PenBorder = new Pen(ColorBg, 1.5f * DpiScale);
         private static readonly Brush BrushWhite = new SolidBrush(Color.White);
         private static readonly Brush BrushSub = new SolidBrush(Color.FromArgb(160, 175, 200));
         private static readonly Brush BrushDate = new SolidBrush(Color.FromArgb(150, 165, 190));
@@ -158,70 +135,9 @@ namespace WinWeather
         private static readonly Brush BrushMin = new SolidBrush(Color.FromArgb(130, 180, 230));
         private static readonly Brush BrushHint = new SolidBrush(Color.FromArgb(110, 125, 150));
         private static readonly Brush BrushWarn = new SolidBrush(Color.FromArgb(255, 176, 120));
-        private static Pen PenSeparator = new Pen(Color.FromArgb(50, 70, 100), 1f * DpiScale);
+        private static readonly Pen PenSeparator = new Pen(Color.FromArgb(50, 70, 100), 1f * DpiScale);
         // GenericTypographic: no extra layout padding, so the centering is optically correct
         private static readonly StringFormat Typo = new StringFormat(StringFormat.GenericTypographic);
-
-        // Recreates only the resources whose size depends on DPI. New resources are created
-        // before the old ones are released, so a failed allocation does not leave null fields.
-        private static void RecreateDpiResources(float scale)
-        {
-            if (scale <= 0f || Math.Abs(scale - DpiScale) < 0.001f) return;
-
-            Font title = new Font("Segoe UI Semibold", 9.5f * scale);
-            Font sub = new Font("Segoe UI", 7.5f * scale);
-            Font day = new Font("Segoe UI Semibold", 8.5f * scale);
-            Font date = new Font("Segoe UI", 7f * scale);
-            Font temp = new Font("Segoe UI Semibold", 9f * scale);
-            Font hint = new Font("Segoe UI", 6.5f * scale);
-            Font center = new Font("Segoe UI", 10f * scale);
-            Pen border = new Pen(ColorBg, 1.5f * scale);
-            Pen separator = new Pen(Color.FromArgb(50, 70, 100), 1f * scale);
-
-            FontTitle.Dispose();
-            FontSub.Dispose();
-            FontDay.Dispose();
-            FontDate.Dispose();
-            FontTemp.Dispose();
-            FontHint.Dispose();
-            FontCenter.Dispose();
-            PenBorder.Dispose();
-            PenSeparator.Dispose();
-
-            DpiScale = scale;
-            FontTitle = title;
-            FontSub = sub;
-            FontDay = day;
-            FontDate = date;
-            FontTemp = temp;
-            FontHint = hint;
-            FontCenter = center;
-            PenBorder = border;
-            PenSeparator = separator;
-        }
-
-        // Releases process-lifetime GDI resources during normal shutdown.
-        private static void DisposeGdiResources()
-        {
-            if (FontTitle != null) FontTitle.Dispose();
-            if (FontSub != null) FontSub.Dispose();
-            if (FontDay != null) FontDay.Dispose();
-            if (FontDate != null) FontDate.Dispose();
-            if (FontTemp != null) FontTemp.Dispose();
-            if (FontHint != null) FontHint.Dispose();
-            if (FontCenter != null) FontCenter.Dispose();
-            if (PenBorder != null) PenBorder.Dispose();
-            if (PenSeparator != null) PenSeparator.Dispose();
-            if (BrushBg != null) BrushBg.Dispose();
-            if (BrushWhite != null) BrushWhite.Dispose();
-            if (BrushSub != null) BrushSub.Dispose();
-            if (BrushDate != null) BrushDate.Dispose();
-            if (BrushMax != null) BrushMax.Dispose();
-            if (BrushMin != null) BrushMin.Dispose();
-            if (BrushHint != null) BrushHint.Dispose();
-            if (BrushWarn != null) BrushWarn.Dispose();
-            if (Typo != null) Typo.Dispose();
-        }
 
         // ---------- Layered window ----------
         // Color key = near-black. With magenta the anti-aliased edge of the rounded
@@ -262,8 +178,6 @@ namespace WinWeather
         private volatile WeatherData _data;
         private volatile bool _loading = true;
         private volatile bool _fetching;
-        private volatile bool _fetchPending;
-        private int _fetchGeneration;
         private volatile string _error = "";
         private volatile int _refreshMinutes = 30;
         private long _nextFetchTicks;      // read/written through Interlocked
@@ -392,11 +306,7 @@ namespace WinWeather
                 CheckOnClick = true,
                 Checked = AutoStartEnabled()
             };
-            autoStartItem.Click += (s, e) =>
-            {
-                SetAutoStart(autoStartItem.Checked);
-                autoStartItem.Checked = AutoStartEnabled();
-            };
+            autoStartItem.Click += (s, e) => SetAutoStart(autoStartItem.Checked);
 
             // Location picker: choose a specific place via Open-Meteo geocoding
             var placeItem = new ToolStripMenuItem("Scegli località…");
@@ -501,7 +411,6 @@ namespace WinWeather
             _pollTimer.Stop();
             if (_tray != null) { _tray.Visible = false; _tray.Dispose(); _tray = null; }
             if (_menu != null) _menu.Dispose();
-            DisposeGdiResources();
             base.OnFormClosing(e);
         }
 
@@ -525,9 +434,6 @@ namespace WinWeather
                 SaveTransparency();
                 SaveRefreshMinutes();
             }
-
-            // Start a refresh queued while another request was still active.
-            if (_fetchPending && !_fetching) { StartFetch(); return; }
 
             // Periodic refresh (also while the window is hidden in the tray)
             if (!_fetching && DateTime.Now.Ticks >= Interlocked.Read(ref _nextFetchTicks)) StartFetch();
@@ -578,44 +484,11 @@ namespace WinWeather
             }
         }
 
-        private const int WmDpiChanged = 0x02E0;
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct NativeRect
-        {
-            public int left, top, right, bottom;
-        }
-
-        protected override void WndProc(ref Message m)
-        {
-            if (m.Msg == WmDpiChanged)
-            {
-                try
-                {
-                    int dpi = m.WParam.ToInt32() & 0xFFFF;
-                    if (dpi > 0)
-                    {
-                        RecreateDpiResources(dpi / 96f);
-                        if (m.LParam != IntPtr.Zero)
-                        {
-                            var suggested = (NativeRect)Marshal.PtrToStructure(m.LParam, typeof(NativeRect));
-                            Location = new Point(suggested.left, suggested.top);
-                            ClientSize = new Size(
-                                Math.Max(1, suggested.right - suggested.left),
-                                Math.Max(1, suggested.bottom - suggested.top));
-                        }
-                        Invalidate();
-                    }
-                }
-                catch (Exception ex) { Log("DPI change: " + ex.Message); }
-            }
-            base.WndProc(ref m);
-        }
-
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
-            ApplyLayeredWindowAttributes();
+            // Magenta color key (transparent rounded corners) + uniform alpha (glass effect)
+            SetLayeredWindowAttributes(Handle, ColorKey, AlphaFor(_transparency), LWA_COLORKEY | LWA_ALPHA);
         }
 
         // Maps 0-100 to alpha 255-50 (never fully invisible)
@@ -623,17 +496,13 @@ namespace WinWeather
 
         private void ApplyTransparency()
         {
-            ApplyLayeredWindowAttributes();
-        }
-
-        private void ApplyLayeredWindowAttributes()
-        {
+            // While the window has never been shown the handle does not exist:
+            // OnHandleCreated applies the value as soon as it is created.
             if (!IsHandleCreated) return;
-            if (!SetLayeredWindowAttributes(Handle, ColorKey, AlphaFor(_transparency), LWA_COLORKEY | LWA_ALPHA))
-                Log("Layered window: SetLayeredWindowAttributes failed (Win32 error " + Marshal.GetLastWin32Error() + ").");
+            SetLayeredWindowAttributes(Handle, ColorKey, AlphaFor(_transparency), LWA_COLORKEY | LWA_ALPHA);
         }
 
-        [DllImport("user32.dll", SetLastError = true)]
+        [DllImport("user32.dll")]
         private static extern bool SetLayeredWindowAttributes(IntPtr hwnd, int crKey, byte bAlpha, int dwFlags);
 
         [DllImport("user32.dll")]
@@ -645,44 +514,22 @@ namespace WinWeather
         }
 
         // ---------- Weather retrieval ----------
-        private sealed class FetchTarget
-        {
-            public string Name;
-            public double Lat;
-            public double Lon;
-            public int Generation;
-        }
-
-        private int CurrentFetchGeneration()
-        {
-            return Interlocked.CompareExchange(ref _fetchGeneration, 0, 0);
-        }
+        private sealed class FetchTarget { public string Name; public double Lat; public double Lon; }
 
         private void StartFetch()
         {
-            if (_fetching)
-            {
-                // Invalidate the current request and queue the latest location/refresh.
-                // The UI timer starts the queued request after the worker finishes.
-                _fetchPending = true;
-                Interlocked.Increment(ref _fetchGeneration);
-                return;
-            }
-
-            _fetchPending = false;
+            if (_fetching) return;
             _fetching = true;
-            int generation = Interlocked.Increment(ref _fetchGeneration);
             Interlocked.Exchange(ref _nextFetchTicks, DateTime.Now.AddMinutes(Math.Max(1, _refreshMinutes)).Ticks);
 
             // The location is copied here: the worker thread never reads form fields.
             ThreadPool.QueueUserWorkItem(FetchWorker,
-                new FetchTarget { Name = _placeName, Lat = _placeLat, Lon = _placeLon, Generation = generation });
+                new FetchTarget { Name = _placeName, Lat = _placeLat, Lon = _placeLon });
         }
 
         private void FetchWorker(object state)
         {
             FetchTarget target = (FetchTarget)state;
-            int generation = target.Generation;
             try
             {
                 double lat, lon;
@@ -698,44 +545,61 @@ namespace WinWeather
                     place = "Roma";
                     try
                     {
-                        var geo = JsonObject(Download("https://ipapi.co/json/"));
-                        string city = JsonString(geo, "city");
+                        string geo = Download("https://ipapi.co/json/");
+                        string city = MatchValue(geo, "city");
+                        // ipapi.co returns latitude/longitude as NUMBERS (no quotes):
+                        // MatchValue never matches, so the app always fell back to Rome.
                         double geoLat, geoLon;
-                        if (TryJsonDouble(geo, "latitude", out geoLat) &&
-                            TryJsonDouble(geo, "longitude", out geoLon) &&
-                            IsValidCoordinate(geoLat, geoLon))
-                        {
-                            lat = geoLat;
-                            lon = geoLon;
-                            if (!string.IsNullOrEmpty(city)) place = city;
-                        }
-                        else Log("IP geolocation: invalid coordinates; using Rome fallback.");
+                        string la = MatchNumber(geo, "latitude");
+                        string lo = MatchNumber(geo, "longitude");
+                        if (!string.IsNullOrEmpty(city)) place = city;
+                        if (la != null && double.TryParse(la, NumberStyles.Float, CultureInfo.InvariantCulture, out geoLat)) lat = geoLat;
+                        if (lo != null && double.TryParse(lo, NumberStyles.Float, CultureInfo.InvariantCulture, out geoLon)) lon = geoLon;
                     }
                     catch (Exception ex) { Log("IP geolocation: " + ex.Message); }
                 }
 
-                if (!IsValidCoordinate(lat, lon)) throw new InvalidDataException("Invalid coordinates.");
                 string url = string.Format(CultureInfo.InvariantCulture,
                     "https://api.open-meteo.com/v1/forecast?latitude={0}&longitude={1}" +
                     "&daily=weather_code,temperature_2m_max,temperature_2m_min" +
                     "&forecast_days=7&timezone=auto", lat, lon);
-                WeatherData data = ParseForecast(Download(url), place);
+                string json = Download(url);
 
-                // A newer location or refresh request invalidates this response.
-                if (generation != CurrentFetchGeneration()) return;
-                _data = data;
-                _error = "";
+                string[] rawDates = ExtractArray(json, "time");
+                int[] codes = ExtractInts(json, "weather_code");
+                double[] tmax = ExtractDoubles(json, "temperature_2m_max");
+                double[] tmin = ExtractDoubles(json, "temperature_2m_min");
+
+                // Every array keeps its placeholders, so they all have the same length:
+                // the drawing loop can never run past the end of one of them.
+                int n = Math.Min(7, Math.Min(Math.Min(rawDates.Length, codes.Length), Math.Min(tmax.Length, tmin.Length)));
+                if (n <= 0) throw new Exception("risposta del servizio meteo non riconosciuta");
+
+                var ci = new CultureInfo("it-IT");
+                var names = new string[n];
+                var dates = new string[n];
+                for (int i = 0; i < n; i++)
+                {
+                    DateTime day;
+                    if (DateTime.TryParseExact(rawDates[i], "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out day))
+                    {
+                        names[i] = i == 0 ? "Oggi" : ci.DateTimeFormat.GetAbbreviatedDayName(day.DayOfWeek);
+                        dates[i] = day.ToString("dd/MM", ci);
+                    }
+                    else { names[i] = rawDates[i]; dates[i] = ""; }
+                }
+
+                _data = new WeatherData(names, dates, Trim(codes, n), Trim(tmax, n), Trim(tmin, n), place);
+                _error = "";   // a successful fetch always clears a previous error
                 _loading = false;
-                Interlocked.Exchange(ref _trayTip,
-                    BuildTrayTip(data.Place, data.Codes[0], data.Tmax[0], data.Tmin[0]));
+                Interlocked.Exchange(ref _trayTip, BuildTrayTip(place, codes[0], tmax[0], tmin[0]));
             }
             catch (Exception ex)
             {
-                Log("Fetch: " + ex.Message);
-                if (generation != CurrentFetchGeneration()) return;
                 _error = "Meteo non disponibile: " + ex.Message;
                 _loading = false;
-                // After a failure the retry comes sooner than the scheduled refresh.
+                Log("Fetch: " + ex.Message);
+                // After a failure the retry comes sooner than the scheduled refresh
                 int retry = Math.Max(1, Math.Min(_refreshMinutes, 5));
                 Interlocked.Exchange(ref _nextFetchTicks, DateTime.Now.AddMinutes(retry).Ticks);
             }
@@ -763,10 +627,9 @@ namespace WinWeather
         }
 
         // HTTP GET with a real timeout and one retry (WebClient has no timeout at all)
-        private const int MaxResponseBytes = 1024 * 1024;
-
         private static string Download(string url)
         {
+            Exception last = null;
             for (int attempt = 0; attempt < 2; attempt++)
             {
                 try
@@ -777,175 +640,77 @@ namespace WinWeather
                     req.ReadWriteTimeout = 8000; // body transfer
                     using (var resp = (HttpWebResponse)req.GetResponse())
                     using (Stream st = resp.GetResponseStream())
-                    using (var ms = new MemoryStream())
-                    {
-                        byte[] buffer = new byte[8192];
-                        long total = 0;
-                        int read;
-                        while ((read = st.Read(buffer, 0, buffer.Length)) > 0)
-                        {
-                            total += read;
-                            if (total > MaxResponseBytes)
-                                throw new InvalidDataException("The server response is too large.");
-                            ms.Write(buffer, 0, read);
-                        }
-                        return Encoding.UTF8.GetString(ms.ToArray());
-                    }
+                    using (var sr = new StreamReader(st, Encoding.UTF8))
+                        return sr.ReadToEnd();
                 }
-                catch (WebException ex)
+                catch (Exception ex)
                 {
-                    int delay;
-                    if (attempt == 1 || !ShouldRetry(ex, out delay)) throw;
-                    Thread.Sleep(delay);
-                }
-                catch (InvalidDataException)
-                {
-                    // A malformed or oversized response is not a transient network failure.
-                    throw;
-                }
-                catch (IOException)
-                {
-                    if (attempt == 1) throw;
-                    Thread.Sleep(500);
+                    last = ex;
+                    if (attempt == 0) Thread.Sleep(500);
                 }
             }
-            throw new InvalidOperationException("Unreachable HTTP retry state.");
+            throw last;
         }
 
-        // Retries network failures and transient HTTP statuses only. Error responses are
-        // disposed here so a failed request does not keep a connection open.
-        private static bool ShouldRetry(WebException ex, out int delay)
+        private static string MatchValue(string json, string key)
         {
-            delay = 500;
-            var response = ex.Response as HttpWebResponse;
-            if (response == null) return true;
-            using (response)
+            var m = Regex.Match(json, "\"" + key + "\"\\s*:\\s*\"([^\"]*)\"");
+            return m.Success ? m.Groups[1].Value : null;
+        }
+
+        // Extracts a numeric JSON value (with or without quotes)
+        private static string MatchNumber(string json, string key)
+        {
+            var m = Regex.Match(json, "\"" + key + "\"\\s*:\\s*\"?(-?[0-9.]+)\"?");
+            return m.Success ? m.Groups[1].Value : null;
+        }
+
+        private static string[] ExtractArray(string json, string key)
+        {
+            var m = Regex.Match(json, "\"" + key + "\"\\s*:\\s*\\[([^\\]]*)\\]");
+            if (!m.Success) return new string[0];
+            var raw = m.Groups[1].Value.Split(',');
+            var list = new List<string>(raw.Length);
+            foreach (var item in raw)
             {
-                int status = (int)response.StatusCode;
-                if (status != 408 && status != 429 && status < 500) return false;
-                string retryAfter = response.Headers["Retry-After"];
-                int seconds;
-                if (int.TryParse(retryAfter, NumberStyles.Integer, CultureInfo.InvariantCulture, out seconds) && seconds >= 0)
-                    delay = seconds > 5 ? 5000 : seconds * 1000;
-                return true;
+                var v = item.Trim().Trim('"');
+                if (v.Length > 0) list.Add(v);
             }
-        }
-
-        private static Dictionary<string, object> JsonObject(string json)
-        {
-            var serializer = new JavaScriptSerializer();
-            var value = serializer.DeserializeObject(json) as Dictionary<string, object>;
-            if (value == null) throw new InvalidDataException("Expected a JSON object.");
-            return value;
-        }
-
-        private static string JsonString(Dictionary<string, object> obj, string key)
-        {
-            object value;
-            return obj.TryGetValue(key, out value) ? value as string : null;
-        }
-
-        private static object[] JsonArray(Dictionary<string, object> obj, string key)
-        {
-            object value;
-            if (!obj.TryGetValue(key, out value) || value == null) return new object[0];
-            var enumerable = value as IEnumerable;
-            if (enumerable == null || value is string || value is IDictionary) return new object[0];
-            var list = new List<object>();
-            foreach (object item in enumerable) list.Add(item);
             return list.ToArray();
         }
 
-        private static bool TryJsonNumber(object raw, out double value)
+        // Unparseable values become a placeholder (never dropped): this keeps every array
+        // aligned with the "time" array, so the drawing loop cannot run out of bounds.
+        private static int[] ExtractInts(string json, string key)
         {
-            value = double.NaN;
-            if (raw == null) return false;
-            try
+            var parts = ExtractArray(json, key);
+            var list = new List<int>(parts.Length);
+            foreach (var p in parts)
             {
-                if (raw is string)
-                    return double.TryParse((string)raw, NumberStyles.Float, CultureInfo.InvariantCulture, out value)
-                        && !double.IsNaN(value) && !double.IsInfinity(value);
-                value = Convert.ToDouble(raw, CultureInfo.InvariantCulture);
-                return !double.IsNaN(value) && !double.IsInfinity(value);
+                int v;
+                list.Add(int.TryParse(p, NumberStyles.Integer, CultureInfo.InvariantCulture, out v) ? v : -1);
             }
-            catch (Exception)
+            return list.ToArray();
+        }
+
+        private static double[] ExtractDoubles(string json, string key)
+        {
+            var parts = ExtractArray(json, key);
+            var list = new List<double>(parts.Length);
+            foreach (var p in parts)
             {
-                value = double.NaN;
-                return false;
+                double v;
+                list.Add(double.TryParse(p, NumberStyles.Float, CultureInfo.InvariantCulture, out v) ? v : double.NaN);
             }
+            return list.ToArray();
         }
 
-        private static bool TryJsonDouble(Dictionary<string, object> obj, string key, out double value)
+        private static T[] Trim<T>(T[] array, int count)
         {
-            value = double.NaN;
-            object raw;
-            return obj.TryGetValue(key, out raw) && TryJsonNumber(raw, out value);
-        }
-
-        private static double JsonDouble(object raw)
-        {
-            double value;
-            return TryJsonNumber(raw, out value) ? value : double.NaN;
-        }
-
-        private static int JsonInt32(object raw)
-        {
-            double value;
-            if (!TryJsonNumber(raw, out value) || value != Math.Floor(value)
-                || value < int.MinValue || value > int.MaxValue) return -1;
-            return (int)value;
-        }
-
-        private static bool IsValidCoordinate(double lat, double lon)
-        {
-            return !double.IsNaN(lat) && !double.IsInfinity(lat)
-                && !double.IsNaN(lon) && !double.IsInfinity(lon)
-                && lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180;
-        }
-
-        private static WeatherData ParseForecast(string json, string place)
-        {
-            var root = JsonObject(json);
-            object dailyValue;
-            if (!root.TryGetValue("daily", out dailyValue)) throw new InvalidDataException("Missing daily forecast.");
-            var daily = dailyValue as Dictionary<string, object>;
-            if (daily == null) throw new InvalidDataException("Invalid daily forecast.");
-
-            object[] rawDates = JsonArray(daily, "time");
-            object[] rawCodes = JsonArray(daily, "weather_code");
-            object[] rawTmax = JsonArray(daily, "temperature_2m_max");
-            object[] rawTmin = JsonArray(daily, "temperature_2m_min");
-            int n = Math.Min(7, rawDates.Length);
-            if (n <= 0) throw new InvalidDataException("The forecast contains no days.");
-
-            var ci = new CultureInfo("it-IT");
-            var names = new string[n];
-            var dates = new string[n];
-            var codes = new int[n];
-            var tmax = new double[n];
-            var tmin = new double[n];
-            for (int i = 0; i < n; i++)
-            {
-                string rawDate = rawDates[i] as string;
-                if (rawDate == null) rawDate = "";
-                DateTime day;
-                if (DateTime.TryParseExact(rawDate, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out day))
-                {
-                    names[i] = i == 0 ? "Oggi" : ci.DateTimeFormat.GetAbbreviatedDayName(day.DayOfWeek);
-                    dates[i] = day.ToString("dd/MM", ci);
-                }
-                else
-                {
-                    names[i] = rawDate.Length > 0 ? rawDate : "—";
-                    dates[i] = "";
-                }
-
-                // Missing or invalid values remain placeholders at the same index.
-                codes[i] = i < rawCodes.Length ? JsonInt32(rawCodes[i]) : -1;
-                tmax[i] = i < rawTmax.Length ? JsonDouble(rawTmax[i]) : double.NaN;
-                tmin[i] = i < rawTmin.Length ? JsonDouble(rawTmin[i]) : double.NaN;
-            }
-            return new WeatherData(names, dates, codes, tmax, tmin, place);
+            if (array.Length == count) return array;
+            var copy = new T[count];
+            Array.Copy(array, copy, count);
+            return copy;
         }
 
         // ---------- Weather descriptions (WMO codes) ----------
@@ -998,12 +763,9 @@ namespace WinWeather
                 return;
             }
 
-            // Header: keep the place/date text clear of the title and the right margin.
+            // Header
             DrawText(g, "WinWeather", FontTitle, BrushWhite, S(16), S(6));
             string sub = d.Place + "  ·  " + DateTime.Now.ToString("dddd d MMMM", new CultureInfo("it-IT"));
-            float titleWidth = Measure(g, "WinWeather", FontTitle).Width;
-            float subMaxWidth = ClientSize.Width - S(32) - titleWidth - S(8);
-            sub = FitText(g, sub, FontSub, subMaxWidth);
             DrawText(g, sub, FontSub, BrushSub, ClientSize.Width - S(16) - Measure(g, sub, FontSub).Width, S(9));
 
             // Day columns
@@ -1045,7 +807,6 @@ namespace WinWeather
             string hint = "Trascina per spostare · Menu: tasto destro sul widget o sull'icona tray";
             Brush hintBrush = BrushHint;
             if (err.Length > 0) { hint = err; hintBrush = BrushWarn; }
-            hint = FitText(g, hint, FontHint, ClientSize.Width - S(32));
             DrawText(g, hint, FontHint, hintBrush, S(16), ClientSize.Height - S(16));
         }
 
@@ -1063,27 +824,6 @@ namespace WinWeather
         private static SizeF Measure(Graphics g, string text, Font font)
         {
             return g.MeasureString(text, font, new PointF(0, 0), Typo);
-        }
-
-        // Binary-search the longest prefix that fits, including an ellipsis.
-        private static string FitText(Graphics g, string text, Font font, float maxWidth)
-        {
-            if (string.IsNullOrEmpty(text)) return text;
-            if (maxWidth <= 0) return "";
-            if (Measure(g, text, font).Width <= maxWidth) return text;
-            const string ellipsis = "…";
-            if (Measure(g, ellipsis, font).Width > maxWidth) return "";
-
-            int low = 0;
-            int high = text.Length;
-            while (low < high)
-            {
-                int mid = (low + high + 1) / 2;
-                string candidate = text.Substring(0, mid) + ellipsis;
-                if (Measure(g, candidate, font).Width <= maxWidth) low = mid;
-                else high = mid - 1;
-            }
-            return low > 0 ? text.Substring(0, low) + ellipsis : ellipsis;
         }
 
         private static void DrawText(Graphics g, string text, Font font, Brush brush, float x, float y)
@@ -1317,30 +1057,19 @@ namespace WinWeather
             }
         }
 
-        // Parses the Open-Meteo geocoding response without regex assumptions about
-        // object nesting, numeric types or escaped strings.
+        // Parse geocoding results: each result object is flat (no nesting).
+        // Note: latitude/longitude are numbers (unquoted), name/country are strings.
         private static string[][] ParseGeocoding(string json)
         {
-            var root = JsonObject(json);
-            object[] results = JsonArray(root, "results");
             var list = new List<string[]>();
-            foreach (object item in results)
+            foreach (Match m in Regex.Matches(json, "\\{[^{}]*\\}"))
             {
-                var place = item as Dictionary<string, object>;
-                if (place == null) continue;
-                string name = JsonString(place, "name");
-                double lat, lon;
-                if (string.IsNullOrEmpty(name)
-                    || !TryJsonDouble(place, "latitude", out lat)
-                    || !TryJsonDouble(place, "longitude", out lon)
-                    || !IsValidCoordinate(lat, lon)) continue;
-                string country = JsonString(place, "country") ?? "";
-                list.Add(new string[] {
-                    name,
-                    lat.ToString("R", CultureInfo.InvariantCulture),
-                    lon.ToString("R", CultureInfo.InvariantCulture),
-                    country
-                });
+                string name = MatchValue(m.Value, "name");
+                string la = MatchNumber(m.Value, "latitude");
+                string lo = MatchNumber(m.Value, "longitude");
+                if (name == null || la == null || lo == null) continue;
+                string country = MatchValue(m.Value, "country");
+                list.Add(new string[] { name, la, lo, country ?? "" });
             }
             return list.ToArray();
         }
@@ -1354,11 +1083,10 @@ namespace WinWeather
             private readonly TextBox _search;
             private readonly ListBox _list;
             private string[][] _results; // name, lat, lon, country
-            private volatile int _searchSeq;      // only the last search may update the list
+            private int _searchSeq;      // only the last search may update the list
 
             public LocationForm()
             {
-                AutoScaleMode = AutoScaleMode.None; // sizes are already scaled by S()
                 Text = "Scegli località";
                 FormBorderStyle = FormBorderStyle.FixedDialog;
                 MaximizeBox = false;
@@ -1504,56 +1232,18 @@ namespace WinWeather
         {
             Screen screen = Screen.PrimaryScreen;
             int edge = ABE_BOTTOM;
-            bool found = false;
             try
             {
-                // Enumerate all taskbar windows: FindWindow alone only covers the primary bar.
-                var rectangles = new List<NativeRect>();
-                var callback = new EnumWindowsProc((hwnd, lParam) =>
+                // SHAppBarMessage gives the real taskbar rectangle and edge
+                // (FindWindow("Shell_TrayWnd") + GetWindowRect only covers the primary bar).
+                var abd = new APPBARDATA { cbSize = Marshal.SizeOf(typeof(APPBARDATA)) };
+                abd.hWnd = FindWindow("Shell_TrayWnd", null);
+                if (abd.hWnd != IntPtr.Zero && SHAppBarMessage(ABM_GETTASKBARPOS, ref abd) != IntPtr.Zero)
                 {
-                    var className = new StringBuilder(256);
-                    GetClassName(hwnd, className, className.Capacity);
-                    string name = className.ToString();
-                    if (name == "Shell_TrayWnd" || name == "Shell_SecondaryTrayWnd")
-                    {
-                        NativeRect rect;
-                        if (GetWindowRect(hwnd, out rect) && rect.right > rect.left && rect.bottom > rect.top)
-                            rectangles.Add(rect);
-                    }
-                    return true;
-                });
-                EnumWindows(callback, IntPtr.Zero);
-
-                foreach (NativeRect rect in rectangles)
-                {
-                    var center = new Point((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
+                    edge = abd.state;
+                    var center = new Point((abd.left + abd.right) / 2, (abd.top + abd.bottom) / 2);
                     foreach (Screen s in Screen.AllScreens)
-                    {
-                        if (!s.Bounds.Contains(center)) continue;
-                        screen = s;
-                        bool horizontal = (rect.bottom - rect.top) <= (rect.right - rect.left);
-                        if (horizontal)
-                            edge = center.Y <= s.Bounds.Top + s.Bounds.Height / 2 ? ABE_TOP : ABE_BOTTOM;
-                        else
-                            edge = center.X <= s.Bounds.Left + s.Bounds.Width / 2 ? ABE_LEFT : ABE_RIGHT;
-                        found = true;
-                        break;
-                    }
-                    if (found) break;
-                }
-
-                if (!found)
-                {
-                    // Fallback to the primary appbar when no taskbar window can be enumerated.
-                    var abd = new APPBARDATA { cbSize = Marshal.SizeOf(typeof(APPBARDATA)) };
-                    abd.hWnd = FindWindow("Shell_TrayWnd", null);
-                    if (abd.hWnd != IntPtr.Zero && SHAppBarMessage(ABM_GETTASKBARPOS, ref abd) != IntPtr.Zero)
-                    {
-                        edge = abd.state;
-                        var center = new Point((abd.left + abd.right) / 2, (abd.top + abd.bottom) / 2);
-                        foreach (Screen s in Screen.AllScreens)
-                            if (s.Bounds.Contains(center)) { screen = s; break; }
-                    }
+                        if (s.Bounds.Contains(center)) { screen = s; break; }
                 }
             }
             catch (Exception ex) { Log("TrayAnchor: " + ex.Message); }
@@ -1567,7 +1257,7 @@ namespace WinWeather
                 case ABE_LEFT: x = wa.Left + S(8); y = wa.Top + S(8); break;
                 case ABE_TOP: x = wa.Right - w - S(8); y = wa.Top + S(8); break;
                 case ABE_RIGHT: x = wa.Right - w - S(8); y = wa.Top + S(8); break;
-                default: x = wa.Right - w - S(8); y = wa.Bottom - h - S(8); break;
+                default: x = wa.Right - w - S(8); y = wa.Bottom - h - S(8); break; // taskbar at the bottom
             }
             x = Math.Max(wa.Left, Math.Min(x, wa.Right - w));
             y = Math.Max(wa.Top, Math.Min(y, wa.Bottom - h));
@@ -1595,17 +1285,6 @@ namespace WinWeather
         [DllImport("shell32.dll")]
         private static extern IntPtr SHAppBarMessage(int dwMessage, ref APPBARDATA pData);
 
-        private delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lParam);
-
-        [DllImport("user32.dll")]
-        private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
-
-        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-        private static extern int GetClassName(IntPtr hwnd, StringBuilder className, int maxCount);
-
-        [DllImport("user32.dll", SetLastError = true)]
-        private static extern bool GetWindowRect(IntPtr hwnd, out NativeRect rect);
-
         [DllImport("user32.dll")]
         private static extern bool SetForegroundWindow(IntPtr hwnd);
 
@@ -1630,10 +1309,10 @@ namespace WinWeather
         {
             try
             {
-                using (var k = Registry.CurrentUser.CreateSubKey(RunPath, true))
+                using (var k = Registry.CurrentUser.OpenSubKey(RunPath, true))
                 {
                     if (k == null) return;
-                    if (on) k.SetValue(AppName, "\"" + Application.ExecutablePath + "\"", RegistryValueKind.String);
+                    if (on) k.SetValue(AppName, "\"" + Application.ExecutablePath + "\"");
                     else k.DeleteValue(AppName, false);
                 }
             }
