@@ -10,6 +10,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Globalization;
@@ -104,7 +105,7 @@ namespace WinWeather
 
     public class MainForm : Form
     {
-        public const string Version = "1.2.1";
+        public const string Version = "1.2.2";
 
         // ---------- Registry / log ----------
         private static readonly string SettingsPath = "Software\\WinWeather";
@@ -143,6 +144,9 @@ namespace WinWeather
         private static Font FontTemp = new Font("Segoe UI Semibold", 9f * DpiScale);
         private static Font FontHint = new Font("Segoe UI", 6.5f * DpiScale);
         private static Font FontCenter = new Font("Segoe UI", 10f * DpiScale);
+        // Bold font for the "Esci" menu item: ToolStripItem does not own its font,
+        // so it is created once here and released with the other resources.
+        private static Font FontMenuExit = new Font("Segoe UI", 9F, FontStyle.Bold);
 
         // Single source of truth for the window colour: the fill and its outline use the
         // exact same colour, so the widget has no coloured frame around it (1.1.2).
@@ -161,6 +165,8 @@ namespace WinWeather
         private static Pen PenSeparator = new Pen(Color.FromArgb(50, 70, 100), 1f * DpiScale);
         // GenericTypographic: no extra layout padding, so the centering is optically correct
         private static readonly StringFormat Typo = new StringFormat(StringFormat.GenericTypographic);
+        // Italian culture for date formatting: created once, not on every paint.
+        private static readonly CultureInfo ItCi = new CultureInfo("it-IT");
 
         // Recreates only the resources whose size depends on DPI. New resources are created
         // before the old ones are released, so a failed allocation does not leave null fields.
@@ -221,6 +227,7 @@ namespace WinWeather
             if (BrushHint != null) BrushHint.Dispose();
             if (BrushWarn != null) BrushWarn.Dispose();
             if (Typo != null) Typo.Dispose();
+            if (FontMenuExit != null) FontMenuExit.Dispose();
         }
 
         // ---------- Layered window ----------
@@ -267,11 +274,15 @@ namespace WinWeather
         private volatile string _error = "";
         private volatile int _refreshMinutes = 30;
         private long _nextFetchTicks;      // read/written through Interlocked
+        // Monotonic clock for fetch scheduling: DateTime.Now jumps when the
+        // system clock is adjusted, which could spam or stall periodic fetches.
+        private static readonly Stopwatch Uptime = Stopwatch.StartNew();
         private string _trayTip;           // read/written through Interlocked
 
         // ---------- Window dragging ----------
         private bool _dragging;
         private Point _dragStart;
+        private Point _dragStartLocation;
 
         // ---------- Tray bar ----------
         private NotifyIcon _tray;
@@ -381,7 +392,7 @@ namespace WinWeather
                 if (v != refreshSlider.Value) { refreshSlider.Value = v; return; } // re-enters and applies
                 _refreshMinutes = v;
                 refreshLabel.Text = "Aggiornamento automatico: " + v + " min";
-                Interlocked.Exchange(ref _nextFetchTicks, DateTime.Now.AddMinutes(v).Ticks);
+                Interlocked.Exchange(ref _nextFetchTicks, (Uptime.Elapsed + TimeSpan.FromMinutes(v)).Ticks);
                 _settingsDirty = true;
             };
             var refreshHost = new ToolStripControlHost(refreshSlider) { AutoSize = false, Width = 200, Height = 32 };
@@ -406,7 +417,7 @@ namespace WinWeather
             var topMostItem = new ToolStripMenuItem("Sempre in primo piano")
             {
                 CheckOnClick = true,
-                Checked = LoadTopMost()
+                Checked = TopMost // reuse the value already applied, not a second registry read
             };
             topMostItem.Click += (s, e) => { TopMost = topMostItem.Checked; SaveTopMost(topMostItem.Checked); };
 
@@ -421,7 +432,7 @@ namespace WinWeather
                 "Info", MessageBoxButtons.OK, MessageBoxIcon.Information);
 
             var exitItem = new ToolStripMenuItem("Esci");
-            exitItem.Font = new Font("Segoe UI", 9F, FontStyle.Bold);
+            exitItem.Font = FontMenuExit;
             exitItem.Click += (s, e) => ExitApp();
 
             menu.Items.Add(transparencyLabel);
@@ -466,6 +477,7 @@ namespace WinWeather
             if (!Visible)
             {
                 if (!_hasSavedPos) Location = ComputeTrayAnchorPosition();
+                RefreshDpiForCurrentScreen();
                 Show();
                 WindowState = FormWindowState.Normal;
             }
@@ -483,6 +495,7 @@ namespace WinWeather
             {
                 // If never moved by the user: reappears above the sun icon in the tray bar
                 if (!_hasSavedPos) Location = ComputeTrayAnchorPosition();
+                RefreshDpiForCurrentScreen();
                 Show();
                 WindowState = FormWindowState.Normal;
                 Activate();
@@ -530,7 +543,7 @@ namespace WinWeather
             if (_fetchPending && !_fetching) { StartFetch(); return; }
 
             // Periodic refresh (also while the window is hidden in the tray)
-            if (!_fetching && DateTime.Now.Ticks >= Interlocked.Read(ref _nextFetchTicks)) StartFetch();
+            if (!_fetching && Uptime.ElapsedTicks >= Interlocked.Read(ref _nextFetchTicks)) StartFetch();
         }
 
         // ---------- Tray bar interaction ----------
@@ -555,7 +568,7 @@ namespace WinWeather
             using (var g = Graphics.FromImage(bmp))
             {
                 g.SmoothingMode = SmoothingMode.AntiAlias;
-                DrawSun(g, 16, 16, 7);
+                DrawSun(g, 16, 16, 7, 1f);
                 // GetHicon() returns an unmanaged handle that Icon.FromHandle does NOT own:
                 // clone the icon (the clone owns its own handle) and release the original.
                 IntPtr hicon = bmp.GetHicon();
@@ -586,6 +599,18 @@ namespace WinWeather
             public int left, top, right, bottom;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct POINT
+        {
+            public int x, y;
+        }
+
+        [DllImport("shcore.dll")]
+        private static extern int GetDpiForMonitor(IntPtr hMonitor, int dpiType, out int dpiX, out int dpiY);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr MonitorFromPoint(POINT pt, int flags);
+
         protected override void WndProc(ref Message m)
         {
             if (m.Msg == WmDpiChanged)
@@ -610,6 +635,29 @@ namespace WinWeather
                 catch (Exception ex) { Log("DPI change: " + ex.Message); }
             }
             base.WndProc(ref m);
+        }
+
+        // Re-check the DPI of the monitor under the window: WM_DPICHANGED is
+        // delivered only to windows with a live handle, so a widget hidden in
+        // the tray while the display scaling changed would otherwise keep the
+        // old fonts and size until the next restart.
+        private void RefreshDpiForCurrentScreen()
+        {
+            try
+            {
+                POINT pt = new POINT { x = Location.X, y = Location.Y };
+                IntPtr hMonitor = MonitorFromPoint(pt, 2); // MONITOR_DEFAULTTONEAREST
+                int dpiX, dpiY;
+                if (hMonitor != IntPtr.Zero &&
+                    GetDpiForMonitor(hMonitor, 0, out dpiX, out dpiY) == 0 && // MDT_EFFECTIVE_DPI
+                    dpiX > 0 && Math.Abs(dpiX / 96f - DpiScale) >= 0.001f)
+                {
+                    RecreateDpiResources(dpiX / 96f);
+                    ClientSize = new Size(S(DesignWidth), S(DesignHeight));
+                    Invalidate();
+                }
+            }
+            catch (Exception ex) { Log("DPI refresh: " + ex.Message); }
         }
 
         protected override void OnHandleCreated(EventArgs e)
@@ -672,11 +720,23 @@ namespace WinWeather
             _fetchPending = false;
             _fetching = true;
             int generation = Interlocked.Increment(ref _fetchGeneration);
-            Interlocked.Exchange(ref _nextFetchTicks, DateTime.Now.AddMinutes(Math.Max(1, _refreshMinutes)).Ticks);
+            Interlocked.Exchange(ref _nextFetchTicks, (Uptime.Elapsed + TimeSpan.FromMinutes(Math.Max(1, _refreshMinutes))).Ticks);
 
             // The location is copied here: the worker thread never reads form fields.
-            ThreadPool.QueueUserWorkItem(FetchWorker,
-                new FetchTarget { Name = _placeName, Lat = _placeLat, Lon = _placeLon, Generation = generation });
+            try
+            {
+                ThreadPool.QueueUserWorkItem(FetchWorker,
+                    new FetchTarget { Name = _placeName, Lat = _placeLat, Lon = _placeLon, Generation = generation });
+            }
+            catch (Exception ex)
+            {
+                // If the item cannot be queued the worker's finally block never
+                // runs: clear the flag here, otherwise every later refresh
+                // would stay queued and the widget would never update again.
+                _fetching = false;
+                _loading = false;
+                Log("QueueUserWorkItem failed: " + ex.Message);
+            }
         }
 
         private void FetchWorker(object state)
@@ -737,7 +797,7 @@ namespace WinWeather
                 _loading = false;
                 // After a failure the retry comes sooner than the scheduled refresh.
                 int retry = Math.Max(1, Math.Min(_refreshMinutes, 5));
-                Interlocked.Exchange(ref _nextFetchTicks, DateTime.Now.AddMinutes(retry).Ticks);
+                Interlocked.Exchange(ref _nextFetchTicks, (Uptime.Elapsed + TimeSpan.FromMinutes(retry)).Ticks);
             }
             finally
             {
@@ -759,7 +819,15 @@ namespace WinWeather
             if (!double.IsNaN(tmax) && !double.IsNaN(tmin))
                 sb.Append(' ').Append(Deg(tmax)).Append('/').Append(Deg(tmin));
             string tip = sb.ToString();
-            return tip.Length > 60 ? tip.Substring(0, 60) : tip;
+            if (tip.Length > 60)
+            {
+                tip = tip.Substring(0, 60);
+                // Never leave half of a surrogate pair at the cut (place names
+                // can contain astral characters).
+                if (char.IsLowSurrogate(tip, tip.Length - 1))
+                    tip = tip.Substring(0, tip.Length - 1);
+            }
+            return tip;
         }
 
         // HTTP GET with a real timeout and one retry (WebClient has no timeout at all)
@@ -827,6 +895,18 @@ namespace WinWeather
                 int seconds;
                 if (int.TryParse(retryAfter, NumberStyles.Integer, CultureInfo.InvariantCulture, out seconds) && seconds >= 0)
                     delay = seconds > 5 ? 5000 : seconds * 1000;
+                else
+                {
+                    // HTTP-date form: wait until that instant, still capped at 5 s.
+                    DateTime when;
+                    if (retryAfter != null &&
+                        DateTime.TryParse(retryAfter, CultureInfo.InvariantCulture,
+                            DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out when))
+                    {
+                        double wait = (when - DateTime.UtcNow).TotalSeconds;
+                        if (wait > 0) delay = wait > 5 ? 5000 : (int)(wait * 1000);
+                    }
+                }
                 return true;
             }
         }
@@ -918,7 +998,7 @@ namespace WinWeather
             int n = Math.Min(7, rawDates.Length);
             if (n <= 0) throw new InvalidDataException("The forecast contains no days.");
 
-            var ci = new CultureInfo("it-IT");
+            var ci = ItCi;
             var names = new string[n];
             var dates = new string[n];
             var codes = new int[n];
@@ -1000,7 +1080,7 @@ namespace WinWeather
 
             // Header: keep the place/date text clear of the title and the right margin.
             DrawText(g, "WinWeather", FontTitle, BrushWhite, S(16), S(6));
-            string sub = d.Place + "  ·  " + DateTime.Now.ToString("dddd d MMMM", new CultureInfo("it-IT"));
+            string sub = d.Place + "  ·  " + DateTime.Now.ToString("dddd d MMMM", ItCi);
             float titleWidth = Measure(g, "WinWeather", FontTitle).Width;
             float subMaxWidth = ClientSize.Width - S(32) - titleWidth - S(8);
             sub = FitText(g, sub, FontSub, subMaxWidth);
@@ -1101,8 +1181,11 @@ namespace WinWeather
         {
             var lines = new List<string>();
             var current = new StringBuilder();
-            foreach (string word in text.Split(' '))
+            foreach (string rawWord in text.Split(' '))
             {
+                // A single word wider than the line (long URL/token in an error
+                // message) would otherwise overflow the widget: fit it first.
+                string word = FitText(g, rawWord, font, maxWidth);
                 string test = current.Length == 0 ? word : current + " " + word;
                 if (current.Length > 0 && Measure(g, test, font).Width > maxWidth)
                 {
@@ -1151,12 +1234,12 @@ namespace WinWeather
 
             if (code == 0)
             {
-                DrawSun(g, cx, cy, r.Width * 0.32f);
+                DrawSun(g, cx, cy, r.Width * 0.32f, DpiScale);
                 return;
             }
             if (code == 1 || code == 2)
             {
-                DrawSun(g, r.X + r.Width * 0.32f, r.Y + r.Height * 0.30f, r.Width * 0.20f);
+                DrawSun(g, r.X + r.Width * 0.32f, r.Y + r.Height * 0.30f, r.Width * 0.20f, DpiScale);
                 DrawCloud(g, cx + r.Width * 0.05f, cy + r.Height * 0.10f, r.Width * 0.62f, Color.FromArgb(225, 230, 240));
                 return;
             }
@@ -1227,19 +1310,21 @@ namespace WinWeather
             }
         }
 
-        private static void DrawSun(Graphics g, float cx, float cy, float radius)
+        // "scale" lets the fixed-size tray icon pass 1 so its rays stay inside
+        // the 32x32 bitmap at any DPI, while the widget scales them normally.
+        private static void DrawSun(Graphics g, float cx, float cy, float radius, float scale)
         {
             using (var b = new SolidBrush(Color.FromArgb(255, 205, 70)))
-            using (var pen = new Pen(Color.FromArgb(255, 205, 70), 2.4f * DpiScale))
+            using (var pen = new Pen(Color.FromArgb(255, 205, 70), 2.4f * scale))
             {
                 g.FillEllipse(b, cx - radius, cy - radius, radius * 2, radius * 2);
                 for (int i = 0; i < 8; i++)
                 {
                     double a = i * Math.PI / 4;
-                    float x1 = cx + (float)Math.Cos(a) * (radius + S(3));
-                    float y1 = cy + (float)Math.Sin(a) * (radius + S(3));
-                    float x2 = cx + (float)Math.Cos(a) * (radius + S(8));
-                    float y2 = cy + (float)Math.Sin(a) * (radius + S(8));
+                    float x1 = cx + (float)Math.Cos(a) * (radius + 3f * scale);
+                    float y1 = cy + (float)Math.Sin(a) * (radius + 3f * scale);
+                    float x2 = cx + (float)Math.Cos(a) * (radius + 8f * scale);
+                    float y2 = cy + (float)Math.Sin(a) * (radius + 8f * scale);
                     g.DrawLine(pen, x1, y1, x2, y2);
                 }
             }
@@ -1264,6 +1349,7 @@ namespace WinWeather
             {
                 _dragging = true;
                 _dragStart = e.Location;
+                _dragStartLocation = Location;
             }
             else if (e.Button == MouseButtons.Right)
             {
@@ -1277,7 +1363,15 @@ namespace WinWeather
         {
             if (_dragging)
             {
-                Location = new Point(Location.X + e.X - _dragStart.X, Location.Y + e.Y - _dragStart.Y);
+                int x = Location.X + e.X - _dragStart.X;
+                int y = Location.Y + e.Y - _dragStart.Y;
+                // Keep the whole widget inside the virtual screen: a position
+                // saved fully off-screen would make the window impossible to
+                // reach again (see LoadPosition, which applies the same guard).
+                Rectangle vs = SystemInformation.VirtualScreen;
+                x = Math.Max(vs.Left, Math.Min(x, vs.Right - Width));
+                y = Math.Max(vs.Top, Math.Min(y, vs.Bottom - Height));
+                Location = new Point(x, y);
             }
         }
 
@@ -1286,7 +1380,8 @@ namespace WinWeather
             if (_dragging)
             {
                 _dragging = false;
-                SavePosition(); // store the new position (registry)
+                // Only write the registry when the window actually moved.
+                if (Location != _dragStartLocation) SavePosition();
             }
         }
 
@@ -1359,6 +1454,7 @@ namespace WinWeather
             public LocationForm()
             {
                 AutoScaleMode = AutoScaleMode.None; // sizes are already scaled by S()
+                Font = new Font("Segoe UI", 9f * DpiScale); // keep text in proportion with the scaled sizes
                 Text = "Scegli località";
                 FormBorderStyle = FormBorderStyle.FixedDialog;
                 MaximizeBox = false;
@@ -1375,7 +1471,8 @@ namespace WinWeather
                 var cancelBtn = new Button { Text = "Annulla", DialogResult = DialogResult.Cancel, Location = new Point(S(278), S(234)), Size = new Size(S(70), S(28)) };
 
                 searchBtn.Click += (s, e) => Search();
-                _search.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter) Search(); };
+                // SuppressKeyPress stops AcceptButton from firing a second search.
+                _search.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; Search(); } };
                 autoBtn.Click += (s, e) => { SelectedPlace = null; DialogResult = DialogResult.OK; Close(); };
                 _list.DoubleClick += (s, e) => ConfirmSelection();
 
@@ -1545,7 +1642,7 @@ namespace WinWeather
                 if (!found)
                 {
                     // Fallback to the primary appbar when no taskbar window can be enumerated.
-                    var abd = new APPBARDATA { cbSize = Marshal.SizeOf(typeof(APPBARDATA)) };
+                    var abd = new APPBARDATA { cbSize = Marshal.SizeOf(typeof(APPBARDATA)), uMsg = ABM_GETTASKBARPOS };
                     abd.hWnd = FindWindow("Shell_TrayWnd", null);
                     if (abd.hWnd != IntPtr.Zero && SHAppBarMessage(ABM_GETTASKBARPOS, ref abd) != IntPtr.Zero)
                     {
@@ -1653,7 +1750,10 @@ namespace WinWeather
                     double la, lo;
                     if (pn != null && pn.Length > 0
                         && double.TryParse(k.GetValue("PlaceLat") as string, NumberStyles.Float, CultureInfo.InvariantCulture, out la)
-                        && double.TryParse(k.GetValue("PlaceLon") as string, NumberStyles.Float, CultureInfo.InvariantCulture, out lo))
+                        && double.TryParse(k.GetValue("PlaceLon") as string, NumberStyles.Float, CultureInfo.InvariantCulture, out lo)
+                        // A corrupted out-of-range value would fail every fetch
+                        // forever: fall back to automatic (IP) location instead.
+                        && IsValidCoordinate(la, lo))
                     {
                         _placeName = pn;
                         _placeLat = la;
