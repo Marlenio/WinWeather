@@ -3,7 +3,7 @@
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 ![AI Assisted](https://img.shields.io/badge/Development-AI_Assisted-purple)
 
-**Release 1.1.2**
+**Release 1.2.1**
 
 Desktop widget for Windows that shows a 7-day graphical weather forecast (today + 6) in a transparent window with rounded corners, desk-widget style. Italian localization.
 
@@ -13,6 +13,9 @@ Desktop widget for Windows that shows a 7-day graphical weather forecast (today 
   - **Left** click on the icon: shows/hides the forecast window.
   - **Right** click on the icon: opens the context menu.
 - **Weather window**: 7 columns (day name, date, weather icon, max/min temperature), with place name and current date in the header.
+- **Reliable refresh**: changing the location or requesting a refresh while a download is active queues the latest request and discards stale responses.
+- **Robust JSON parsing**: missing or invalid values remain aligned with their day column instead of shifting temperatures or dates.
+- **Multi-monitor and DPI support**: per-monitor DPI awareness, DPI-change handling, and taskbar enumeration for the default window position.
 - **Window position**:
   - Default: above the sun icon in the tray bar, always fully visible even at low resolutions or with the icon close to the right edge of the screen.
   - If the window is moved by dragging, the new position is stored in the registry (`HKCU\Software\WinWeather`, X/Y values) and restored even after restarting the app or Windows.
@@ -23,7 +26,7 @@ Desktop widget for Windows that shows a 7-day graphical weather forecast (today 
   - *Choose location…*: search and select a specific place via the Open-Meteo geocoding API; the choice is saved in the registry, with an option to go back to the automatic (IP) location.
   - *Always on top*: keeps the window above all other windows (preference saved in the registry).
   - *Refresh now*: downloads the forecast immediately (useful after choosing a place or after a network failure).
-  - *Info*: shows the release number (1.1.2).
+  - *Info*: shows the release number (1.2.1).
   - *Exit*: closes the application and removes the icon from the tray bar.
 - **Tray icon tooltip**: shows the current conditions of today (place, weather, max/min temperature).
 - **Network failures**: after an error the last forecast stays on screen with a warning line, and the retry comes after 5 minutes instead of waiting for the scheduled refresh.
@@ -34,12 +37,13 @@ Desktop widget for Windows that shows a 7-day graphical weather forecast (today 
 ## Weather data
 
 - Forecast: [Open-Meteo](https://open-meteo.com) — free API, no key required.
-- Location: automatic IP geolocation (ipapi.co) with fallback to Rome (41.8919, 12.5113), or a manually selected place via the Open-Meteo geocoding API.
-- Both APIs are reached over HTTPS with **TLS 1.2** (TLS 1.3 is used as well when the installed .NET Framework supports it); each request has an 8-second timeout and one retry.
+- Location: automatic IP geolocation (ipapi.co) with fallback to Rome (41.8919, 12.5113), or a manually selected place via the Open-Meteo geocoding API. The city name is used only when both IP coordinates are valid.
+- Both APIs are reached over HTTPS with **TLS 1.2** (TLS 1.3 is used as well when the installed .NET Framework supports it); each request has an 8-second timeout and one retry for transient failures.
+- HTTP responses are limited to 1 MB, and non-transient HTTP errors are not retried.
 
 ## Requirements
 
-- Windows 10/11 with .NET Framework 4.x (already present on modern Windows versions).
+- Windows 10/11 with **.NET Framework 4.5 or later** (.NET Framework 4.6+ is recommended).
 - TLS 1.2 enabled in the operating system (default on Windows 10/11).
 
 ## Building
@@ -47,15 +51,16 @@ Desktop widget for Windows that shows a 7-day graphical weather forecast (today 
 From the workspace root, with the .NET Framework 4 compiler:
 
 ```
-C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /win32icon:WinWeather\WinWeather.ico /out:WinWeather\WinWeather.exe /reference:System.dll,System.Drawing.dll,System.Windows.Forms.dll WinWeather\Program.cs
+C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /win32icon:WinWeather\WinWeather.ico /out:WinWeather\WinWeather.exe /reference:System.dll,System.Drawing.dll,System.Windows.Forms.dll,System.Web.Extensions.dll WinWeather\Program.cs
 ```
 
-The source targets the language level of that compiler (C# 5): no NuGet packages, no `System.Text.Json`, and no project file are used.
+The source targets the language level of that compiler (C# 5): no NuGet packages, no `System.Text.Json`, and no project file are used. JSON parsing uses the framework `JavaScriptSerializer` from `System.Web.Extensions.dll`.
 
 ## Installation / distribution
 
 - Executable: `C:\Program Files\WinWeather\WinWeather.exe`
 - Sources and resources (`Program.cs`, `WinWeather.ico`, `README.md`)
+- `dist\` contains Windows/source ZIP archives and one non-cumulative changelog per release.
 - To stop a running instance from a script: `WinWeather.exe --esci`
 
 ## Project files
@@ -66,9 +71,23 @@ The source targets the language level of that compiler (C# 5): no NuGet packages
 | `WinWeather.exe` | Compiled executable with embedded sun icon |
 | `WinWeather.ico` | Sun icon used for the executable and the tray bar |
 | `README.md` | This document |
-| `Old\` | Zip archives of the previous releases (1.0.0, 1.1.0, 1.1.1) |
+| `Old\` | Zip archives of the previous releases (1.0.0, 1.1.0, 1.1.1, 1.1.2) |
+| `dist\` | Release archives and per-version changelogs |
 
 ## Changelog
+
+### 1.2.1 (vs 1.1.2)
+
+**Fixes and improvements**
+
+- **Refresh race condition**: a location change or manual refresh during an active download now queues the latest request and invalidates the old response, so stale data cannot overwrite the new selection.
+- **JSON parsing**: replaced regex parsing with `JavaScriptSerializer`; `null`, empty, missing, escaped, decimal and exponential values are handled without shifting day/temperature columns.
+- **IP geolocation**: the city name is used only when both coordinates are valid; invalid data keeps the explicit Rome fallback and is logged.
+- **HTTP robustness**: only transient failures are retried, `Retry-After` is honored with a bounded delay, and responses are capped at 1 MB.
+- **DPI and multi-monitor support**: per-monitor DPI awareness, `WM_DPICHANGED` resource recreation, and enumeration of all taskbar windows for the default position.
+- **Search synchronization**: the geocoding sequence counter is visible across threads, and the location dialog no longer applies a second automatic scale.
+- **Reliability and cleanup**: auto-start creates the Run key when needed and refreshes the checkbox; Win32 failures are logged; GDI resources are disposed; long header/error text is truncated with an ellipsis.
+- Info dialog, User-Agent, build instructions and documentation updated to release **1.2.1**.
 
 ### 1.1.2 (vs 1.1.1)
 
@@ -101,7 +120,7 @@ The source targets the language level of that compiler (C# 5): no NuGet packages
 - **Transparency**: `ApplyTransparency` is also applied in `OnHandleCreated`, so the rounded transparent corners are correct when the value is restored from the registry before the handle exists.
 - **Icon handle leak**: `CreateSunIcon` releases the GDI icon handle (`DestroyIcon`) after cloning it into an `Icon`.
 - **Saved position off-screen**: the stored X/Y is validated against all connected monitors (`Screen.AllScreens`); if it is no longer reachable the widget is repositioned above the tray icon and a note is written to the log.
-- **Tray anchor**: the default position is computed from the actual taskbar rectangle (`SHAppBarMessage`/`ABM_GETTASKBARPOS`) instead of assuming a bottom taskbar of a fixed height.
+- **Tray anchor**: the default position is computed from the actual taskbar rectangle (`SHAppBarMessage`/`ABM_GETTASKBARPOS`) instead of assuming a fixed bottom taskbar.
 - **Auto-start**: the `Run` key is compared with `Application.ExecutablePath`, so the checkbox is correct when the exe is moved or when the stored path differs in casing.
 - **Dates**: `DateTime.TryParseExact` with `InvariantCulture` for the API dates, and `Math.Round(..., MidpointRounding.AwayFromZero)` for the temperature formatting.
 - **Geocoding dialog**: a sequence counter discards stale search responses, so a slow answer can no longer overwrite the results of a newer search.
