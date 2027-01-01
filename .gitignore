@@ -8,6 +8,7 @@ bin/
 obj/
 Debug/
 Release/
+dist/
 
 # Version backups (not tracked)
 Old/
